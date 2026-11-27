@@ -1,0 +1,20 @@
+slug: word-analysis-report
+name: 数据分析 Word 报告
+version: 1.0.0
+description: 用当前数据和已核验的分析结果生成带表格和图表的 Word 报告。
+when_to_use: 用户要求分析数据并交付 Word 报告，或把当前分析结果导出为 DOCX。
+triggers: ["Word 报告", "Word报告", "docx", "数据分析报告"]
+requires: [docx, PIL]
+tools:
+  - name: export_docx
+    title: 导出 Word 报告
+    description: 将已计算的分析结论、来源、表格和图表导出成可下载的 Word 报告。
+    runtime: python
+    entry: tools.report:export_docx
+    returns: artifact
+    needs_data: false
+    params_schema:
+      report:
+        type: object
+        required: true
+        description: 报告对象。字段定义见 references/report-input.md。

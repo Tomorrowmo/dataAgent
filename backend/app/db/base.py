@@ -86,6 +86,8 @@ async def init_db() -> None:
             conv_cols = await conn.run_sync(_existing_cols, "conversations")
             if "pipeline_state" not in conv_cols:
                 await conn.execute(text("ALTER TABLE conversations ADD COLUMN pipeline_state JSON DEFAULT '{}'"))
+            if "source" not in conv_cols:
+                await conn.execute(text("ALTER TABLE conversations ADD COLUMN source VARCHAR(16) DEFAULT ''"))
 
             # Free-form canvas layout on flow_templates.
             tpl_cols = await conn.run_sync(_existing_cols, "flow_templates")

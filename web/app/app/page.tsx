@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Sidebar from '@/components/Sidebar';
 import ChatView from '@/components/ChatView';
 import DatasetsView from '@/components/DatasetsView';
@@ -20,6 +20,22 @@ export default function WorkspacePage() {
   // nothing is lost and an in-flight AI edit keeps streaming. Like ChatView.
   const [opened, setOpened] = useState<Set<View>>(() => new Set<View>(['chat']));
   useEffect(() => { setOpened((s) => (s.has(view) ? s : new Set(s).add(view))); }, [view]);
+  // a shared link like …/app#settings/a2a opens straight on that settings tab
+  useEffect(() => {
+    const h = window.location.hash;
+    if (!h.startsWith('#settings')) return;
+    const m = /^#settings\/(\w+)/.exec(h);
+    if (m) { try { localStorage.setItem('rlab.settingsTab', m[1]); } catch { /* storage blocked */ } }
+    setView('settings');
+  }, []);
+  // leaving 设置 → drop its #settings/<tab> from the address bar
+  const prevView = useRef(view);
+  useEffect(() => {
+    if (prevView.current === 'settings' && view !== 'settings' && window.location.hash.startsWith('#settings')) {
+      try { window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`); } catch { /* ignore */ }
+    }
+    prevView.current = view;
+  }, [view]);
   const [activeConv, setActiveConv] = useState<number | null>(null);
   const [convVer, setConvVer] = useState(0);
   // A suggestion clicked in the datasets view that should be asked in chat:
@@ -105,7 +121,7 @@ export default function WorkspacePage() {
           <div className={`h-full ${view === 'skills' ? '' : 'hidden'}`}><SkillsView /></div>
         )}
         {view === 'feedback' && <FeedbackInbox onJump={jumpTo} />}
-        {view === 'settings' && <SettingsView />}
+        {view === 'settings' && <SettingsView onOpenConversation={(id) => { setActiveConv(id); setView('chat'); }} />}
         {view === 'about' && <AboutView />}
       </main>
       <FeedbackButton view={view} conversationId={activeConv} datasetId={view === 'datasets' ? activeDataset : null} />

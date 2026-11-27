@@ -311,6 +311,8 @@ class Conversation(Base):
     # a pipeline (去噪 → 检测 → 插值 …) keeps composing across messages instead of
     # resetting every turn. Cleared by /reset-pipeline.
     pipeline_state: Mapped[dict] = mapped_column(JSON, default=dict)
+    # Where the conversation came from: "" (web) | "a2a" (another agent via A2A).
+    source: Mapped[str] = mapped_column(String(16), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     messages: Mapped[list["Message"]] = relationship(
@@ -412,3 +414,57 @@ class Message(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     conversation: Mapped["Conversation"] = relationship(back_populates="messages")
+
+
+# ── A2A (Agent2Agent) 对外访问 ──────────────────────────────────────────────
+# 其他智能体通过 A2A 协议调用本智能体。钥匙绑定一个后台账号；任务和会话
+# 一一记录，结束后仍可查询（见 pk/claude/A2A适配方案-1.md）。
+
+class A2AKey(Base):
+    """发给调用方智能体的访问钥匙。只存哈希，明文只在创建时显示一次。"""
+    __tablename__ = "a2a_keys"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(120))
+    prefix: Mapped[str] = mapped_column(String(16))                 # 明文前几位，便于辨认
+    key_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    created_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    last_used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class A2AContext(Base):
+    """A2A contextId ↔ 会话。同一 contextId 的任务进同一个会话、排队执行。"""
+    __tablename__ = "a2a_contexts"
+
+    context_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    conversation_id: Mapped[int] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"), index=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    key_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class A2ATask(Base):
+    """一次 A2A 任务 = 会话里的一轮。输入落库，服务重启后可自动重跑。"""
+    __tablename__ = "a2a_tasks"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    context_id: Mapped[str] = mapped_column(String(64), index=True)
+    conversation_id: Mapped[int] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"), index=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    key_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    # submitted | working | completed | failed | canceled | rejected
+    state: Mapped[str] = mapped_column(String(16), default="submitted", index=True)
+    status_text: Mapped[str] = mapped_column(Text, default="")
+    protocol: Mapped[str] = mapped_column(String(8), default="1.0")   # 调用方用的协议版本
+    base_url: Mapped[str] = mapped_column(String(512), default="")
+    input: Mapped[dict] = mapped_column(JSON, default=dict)           # 问题、文件、数据集、技能
+    artifacts: Mapped[list] = mapped_column(JSON, default=list)       # 结束时的交付物（A2A 1.0 格式）
+    meta: Mapped[dict] = mapped_column(JSON, default=dict)            # partial / unfinished / 重跑说明
+    user_message_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    message_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    attempt: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)

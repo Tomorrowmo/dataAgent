@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>输入选择效果图</title>
+<style>
+:root{--ink-900:#16191d;--ink-800:#262a30;--ink-700:#363b42;--ink-600:#525861;--ink-500:#69707a;--ink-400:#a0a6ae;--ink-300:#c6cbd1;--ink-200:#dfe2e6;--ink-150:#eceef1;--ink-100:#f3f4f6;--ink-50:#f8f9fa;
+  --brand:#2b4c6f;--brand-50:#eef2f6;--brand-400:#5f7e9d;--warn:#7a5300;--warn-50:#fbf6e8;--ok:#22603b;--hint:#5b7089;
+  --sans:"IBM Plex Sans","PingFang SC","Microsoft YaHei",system-ui,sans-serif;--mono:"IBM Plex Mono",Consolas,monospace}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:var(--sans);background:var(--ink-100);color:var(--ink-900);font-size:14px;padding:28px 16px 60px}
+.wrap{max-width:1180px;margin:0 auto}
+h1{font-size:20px;font-weight:600}
+.lead{margin-top:6px;color:var(--ink-600);font-size:13px;line-height:1.7;max-width:860px}
+.grid{display:grid;grid-template-columns:minmax(0,720px) minmax(0,1fr);gap:28px;margin-top:22px;align-items:start}
+@media(max-width:1000px){.grid{grid-template-columns:1fr}}
+.cap{font-size:12px;color:var(--ink-500);margin:18px 0 8px;letter-spacing:.02em}
+.cap:first-child{margin-top:0}
+/* chat */
+.user{display:flex;justify-content:flex-end}
+.user div{background:var(--brand);color:#fff;border-radius:10px 10px 2px 10px;padding:8px 12px;font-size:14px;max-width:80%;line-height:1.6}
+.bot{background:#fff;border-radius:10px;box-shadow:0 0 0 1px var(--ink-200);padding:14px 16px;margin-top:10px}
+.steps{border-left:2px solid var(--ink-150);padding-left:12px;margin-bottom:12px}
+.step{padding:6px 0}
+.step+.step{border-top:1px solid var(--ink-100)}
+.step .h{font-size:13px;color:var(--ink-800);display:flex;align-items:center;gap:6px}
+.step .h b{font-weight:500}
+.step .h .ok{color:var(--ok);font-size:12px}
+.step .in{font-size:11px;color:var(--ink-500);margin-top:2px}
+.step .in.warn{color:var(--warn)}
+.chart{height:92px;border-radius:6px;background:var(--ink-50);margin-top:6px;position:relative;overflow:hidden}
+.chart svg{position:absolute;inset:0;width:100%;height:100%}
+.ans{font-size:14px;line-height:1.75;color:var(--ink-700)}
+.ans b{color:var(--ink-900)}
+/* choice */
+.choice{margin-top:14px;padding-top:12px;border-top:1px solid var(--ink-150)}
+.choice .q{font-size:14px;font-weight:500;color:var(--ink-900)}
+.choice .why{font-size:12px;color:var(--ink-600);margin-top:3px;line-height:1.6}
+.opts{margin-top:10px;border-radius:6px;box-shadow:0 0 0 1px var(--ink-200);overflow:hidden}
+.opt{display:grid;grid-template-columns:16px 1fr auto;gap:10px;align-items:center;padding:9px 12px;cursor:pointer;background:#fff}
+.opt+.opt{border-top:1px solid var(--ink-150)}
+.opt:hover{background:var(--ink-50)}
+.opt.sel{background:var(--brand-50)}
+.opt .r{width:14px;height:14px;border-radius:50%;box-shadow:inset 0 0 0 1.5px var(--ink-300)}
+.opt.sel .r{box-shadow:inset 0 0 0 4.5px var(--brand)}
+.opt .n{font-size:13px;color:var(--ink-800);display:flex;gap:8px;align-items:center;min-width:0}
+.opt .n span.t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.opt .m{font-size:11px;color:var(--ink-500);margin-top:2px;font-family:var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.opt .rows{font:12px var(--mono);color:var(--ink-600);white-space:nowrap}
+.opt .rows.low{color:var(--warn)}
+.rec{font:500 10px var(--sans);color:var(--brand);box-shadow:0 0 0 1px var(--brand-400);border-radius:3px;padding:0 4px;flex:none}
+.act{display:flex;align-items:center;gap:10px;margin-top:10px}
+.btn{height:30px;padding:0 12px;border-radius:4px;border:0;font:13px var(--sans);cursor:pointer;background:var(--brand);color:#fff}
+.btn:hover{background:#213c59}
+.act .hint{font-size:12px;color:var(--hint)}
+.done{font-size:12px;color:var(--ink-500);margin-top:10px}
+/* notes */
+.blk{background:#fff;border-radius:6px;box-shadow:0 0 0 1px var(--ink-150);padding:16px 18px}
+.blk+.blk{margin-top:16px}
+.blk h3{font-size:14px;font-weight:600}
+.blk p,.blk li{font-size:13px;line-height:1.75;color:var(--ink-700)}
+.blk ol,.blk ul{margin:6px 0 0 18px}
+.prio{font:600 11px var(--mono);color:#fff;background:var(--ink-700);border-radius:3px;padding:0 4px;margin-right:4px}
+.prio.p0{background:#8f2a23}.prio.p1{background:#7a5300}
+code{font-family:var(--mono);font-size:12px;background:var(--ink-100);padding:0 3px;border-radius:2px}
+.a2a{font-size:12px;line-height:1.7;color:var(--ink-700);background:var(--ink-50);border-radius:5px;padding:8px 10px;margin-top:8px;font-family:var(--mono)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>链式输入 · 输入可见 + 歧义时让用户选</h1>
+  <p class="lead">场景取自首页案例 b1：先筛出第 1 圈和第 50 圈两行算端点，再画"容量随圈数变化"——曲线需要全部 51 行，但当前输入只剩 2 行。上半部分是第 2 层（每一步标出输入），下半部分是第 3 层（判断有歧义时，本轮先停下，给出可点的选项）。选项可以点。</p>
+
+  <div class="grid">
+    <div>
+      <div class="cap">对话里</div>
+      <div class="user"><div>第 1 圈到第 50 圈的容量衰减和内阻变化，并画出变化曲线</div></div>
+
+      <div class="bot">
+        <div class="steps">
+          <div class="step">
+            <div class="h"><span class="ok">✓</span><b>按条件筛选行</b><span style="color:var(--ink-400);font-size:12px">cycle == 1 or cycle == 50</span></div>
+            <div class="in">输入：源数据「示例·电池循环」（51 行）</div>
+          </div>
+          <div class="step">
+            <div class="h"><span class="ok">✓</span><b>线性回归</b><span style="color:var(--ink-400);font-size:12px">capacity_Ah ~ cycle</span></div>
+            <div class="in">输入：源数据「示例·电池循环」（51 行）· 智能体指定</div>
+          </div>
+          <div class="step">
+            <div class="h" style="color:var(--warn)"><span>⏸</span><b>画图</b><span style="font-size:12px">容量、内阻随圈数变化 —— 未执行</span></div>
+            <div class="in warn">输入：上一步的结果「按条件筛选行」（2 行，源数据 51 行）—— 不是全部数据</div>
+          </div>
+        </div>
+
+        <div class="ans">
+          第 1 圈到第 50 圈：容量从 <b>2.311 Ah</b> 降到 <b>2.193 Ah</b>（−5.1%），内阻从 <b>18.57 mΩ</b> 升到 <b>21.13 mΩ</b>（+13.8%）。全程线性拟合：容量 −0.0024 Ah/圈（R² 0.993），内阻 +0.0516 mΩ/圈（R² 0.981）。
+        </div>
+
+        <div class="choice" id="choice">
+          <div class="q">画曲线该用哪份数据？</div>
+          <div class="why">画图需要完整的序列，但上一步只留下了 2 行（源数据 51 行），直接画会只有 2 个点。选一份数据，从这一步接着画。</div>
+          <div class="opts">
+            <div class="opt sel" data-l="源数据「示例·电池循环」（51 行）">
+              <span class="r"></span>
+              <div style="min-width:0"><div class="n"><span class="t">源数据「示例·电池循环」</span><span class="rec">推荐</span></div>
+                <div class="m">cycle · capacity_Ah · resistance_mOhm · temp_rise_K</div></div>
+              <span class="rows">51 行</span>
+            </div>
+            <div class="opt" data-l="第 1 步「按条件筛选行」的结果（2 行）">
+              <span class="r"></span>
+              <div style="min-width:0"><div class="n"><span class="t">第 1 步「按条件筛选行」的结果</span></div>
+                <div class="m">cycle == 1 or cycle == 50</div></div>
+              <span class="rows low">2 行</span>
+            </div>
+          </div>
+          <div class="act"><button class="btn" id="go">用这份数据继续</button><span class="hint">也可以直接在输入框里说明要用哪份数据</span></div>
+        </div>
+      </div>
+
+      <div id="after" style="display:none">
+        <div class="cap">点了之后（自动发出的下一条消息）</div>
+        <div class="user"><div id="aftertext"></div></div>
+        <div class="bot">
+          <div class="steps">
+            <div class="step">
+              <div class="h"><span class="ok">✓</span><b>画图</b><span style="color:var(--ink-400);font-size:12px">capacity_Ah、resistance_mOhm ~ cycle</span></div>
+              <div class="in" id="afterin">输入：源数据「示例·电池循环」（51 行）· 你指定的</div>
+              <div class="chart"><svg viewBox="0 0 600 92" preserveAspectRatio="none"><polyline fill="none" stroke="#2e5f8a" stroke-width="2" points="0,18 60,22 120,27 180,31 240,37 300,41 360,46 420,52 480,56 540,61 600,66"/><polyline fill="none" stroke="#d0702e" stroke-width="2" points="0,76 60,72 120,69 180,64 240,60 300,57 360,52 420,48 480,44 540,40 600,36"/></svg></div>
+            </div>
+          </div>
+          <div class="ans">已用全部 51 圈画出容量（下降）与内阻（上升）两条曲线……</div>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="blk">
+        <h3>什么时候会停下来问</h3>
+        <ul>
+          <li><b>需要完整序列的步骤</b>（画曲线、频谱、滤波平滑、找峰、插值）用的输入<b>不到源数据的 1/10</b>，且源数据 ≥ 30 行。</li>
+          <li>自动换输入之后，这一步<b>仍然失败</b>，且还有别的候选数据。</li>
+          <li>同一轮里已经<b>来回切换输入 2 次</b>以上。</li>
+        </ul>
+        <p style="margin-top:6px">答案唯一时（要的列只有某一份数据里有）不问，直接换并在"输入"行里写明。回归分析、统计这类本来就常在筛选结果上做的步骤，不会因为行数少而触发。</p>
+      </div>
+      <div class="blk">
+        <h3>A2A 调用时</h3>
+        <p>调用方是机器，不停下来问：直接按"推荐"的那份数据继续，并在结论里说明。</p>
+        <div class="a2a">（画图改用源数据「示例·电池循环」51 行：上一步的结果只有 2 行，不足以画曲线。）</div>
+      </div>
+      <div class="blk">
+        <h3>自审（按优先级）</h3>
+        <ol>
+          <li><span class="prio p0">P0</span>"悄悄算错"比报错危险：行数骤减 + 需要完整序列这一条必须拦住；阈值用首页 12 个案例回归，不能误伤 w1（筛线性段后做回归）。</li>
+          <li><span class="prio p0">P0</span>停下来时，已经算完的结果要照常给出（上面的端点和斜率），不能整轮白跑。</li>
+          <li><span class="prio p1">P1</span>点"继续"要锁定输入，不能又被跨轮流水线接到上一轮的结果上（之前的坑）。</li>
+          <li><span class="prio p1">P1</span>选项最多列 4 个：源数据 + 本轮行数不同的步骤结果，按"推荐"排第一。</li>
+          <li><span class="prio">P2</span>旧会话没有选项字段，界面照常显示，不报错。</li>
+        </ol>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+const opts=[...document.querySelectorAll('.opt')];
+opts.forEach(o=>o.onclick=()=>{opts.forEach(x=>x.classList.remove('sel'));o.classList.add('sel');});
+document.getElementById('go').onclick=()=>{
+  const l=document.querySelector('.opt.sel').dataset.l;
+  document.getElementById('aftertext').textContent=`改用${l}继续：画出容量和内阻随圈数的变化曲线`;
+  document.getElementById('afterin').textContent=`输入：${l} · 你指定的`;
+  document.getElementById('choice').querySelector('.act').innerHTML='<span class="done">已选择：'+l+'</span>';
+  document.querySelectorAll('.opt').forEach(o=>{o.style.pointerEvents='none';});
+  document.getElementById('after').style.display='';
+};
+</script>
+</body>
+</html>

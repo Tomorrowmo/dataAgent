@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 from dataclasses import dataclass, field
@@ -141,18 +142,159 @@ def _extract_partial_answer(raw: str) -> str:
     return s.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"').replace("\\\\", "\\")
 
 
+# DeepSeek sometimes answers in its NATIVE tool-call markup instead of our JSON:
+#   <｜｜DSML｜｜ invoke name="run_tool"><｜｜DSML｜｜ parameter name="args" …>{…}</…parameter></…invoke>
+# Unparsed, that reply looked like an empty answer — the agent then asked the
+# model to "answer in text" and it described a chart / a CL column it never made.
+_DSML_INVOKE = re.compile(r'invoke\s+name="([^"]+)"[^>]*>(.*?)</[^>]*?invoke>', re.S)
+_DSML_PARAM = re.compile(r'parameter\s+name="([^"]+)"[^>]*>(.*?)</[^>]*?parameter>', re.S)
+
+
+def _parse_dsml(text: str) -> Optional[Dict[str, Any]]:
+    m = _DSML_INVOKE.search(text)
+    if not m:
+        return None
+    name = m.group(1).strip()
+    params: Dict[str, Any] = {}
+    for pn, pv in _DSML_PARAM.findall(m.group(2)):
+        pv = pv.strip()
+        try:
+            params[pn] = json.loads(pv, strict=False)
+        except (json.JSONDecodeError, TypeError):
+            params[pn] = pv
+    prefix = re.sub(r"<[^<>]*$", "", text[:m.start()])          # drop the unclosed "<｜｜DSML｜｜ " before invoke
+    thought = re.sub(r"<[^>]*>", " ", prefix).strip()
+    if name in _KNOWN_ACTIONS:
+        args = params["args"] if isinstance(params.get("args"), dict) else {k: v for k, v in params.items() if k != "args"}
+        return {"thought": thought, "action": name, "args": args}
+    # invoke name is a library tool slug → run it
+    p = params.get("params") if isinstance(params.get("params"), dict) else {k: v for k, v in params.items() if k != "args"}
+    return {"thought": thought, "action": "run_tool", "args": {"slug": name, "params": p}}
+
+
+def _looks_like_action(val: Any) -> bool:
+    if isinstance(val, list):
+        return any(_looks_like_action(x) for x in val[:3])
+    return isinstance(val, dict) and any(k in val for k in (*_ACTION_KEYS, "actions", "steps", "plan", "tool_calls", "text", "answer"))
+
+
 def _safe_parse_json(text: str) -> Dict[str, Any]:
     text = text.strip()
+    if "invoke name=" in text:
+        d = _parse_dsml(text)
+        if d is not None:
+            return d
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?", "", text)
         text = re.sub(r"```$", "", text).strip()
+    # strict=False: models often put literal newlines inside the answer string,
+    # which strict JSON rejects — a complete, correct answer then got thrown away.
     try:
-        return json.loads(text)
+        return json.loads(text, strict=False)
     except json.JSONDecodeError:
+        # Several JSON objects in one reply (a model that "plans" two actions) or
+        # prose around the object: decode the FIRST complete value that looks like
+        # an action (never a stray inner fragment such as a list of numbers).
+        dec = json.JSONDecoder(strict=False)
+        for m in re.finditer(r"[\[{]", text):
+            try:
+                val, _ = dec.raw_decode(text, m.start())
+            except json.JSONDecodeError:
+                continue
+            if _looks_like_action(val):
+                return val
         m = _JSON_RE.search(text)
         if m:
-            return json.loads(m.group(0))
+            return json.loads(m.group(0), strict=False)
         raise
+
+
+_ACTION_KEYS = ("action", "tool", "tool_name", "name", "function", "type")
+_ARGS_KEYS = ("args", "arguments", "parameters", "params", "input", "tool_input")
+
+
+def _normalize_action(parsed: Any) -> Dict[str, Any]:
+    """Map the shapes models emit instead of {"thought","action","args"} onto it:
+    OpenAI-style {"name","arguments"} / {"function":{...}}, {"tool": ...}, a list
+    of actions, or a plan {"actions"/"steps":[...]} — the first action wins.
+    Without this, such a reply parsed as an EMPTY answer: the agent then nudged
+    the model to "answer in text" and it described a chart instead of drawing it."""
+    if isinstance(parsed, list):
+        parsed = next((x for x in parsed if isinstance(x, dict)), {})
+    if not isinstance(parsed, dict):
+        return {}
+    if "action" in parsed:
+        return parsed
+    for plan_key in ("actions", "steps", "plan", "tool_calls"):
+        plan = parsed.get(plan_key)
+        if isinstance(plan, list) and plan and isinstance(plan[0], dict):
+            first = _normalize_action(plan[0])
+            if first.get("action"):
+                if parsed.get("thought") and not first.get("thought"):
+                    first["thought"] = parsed["thought"]
+                return first
+    fn = parsed.get("function")
+    if isinstance(fn, dict):
+        parsed = {**parsed, **fn}
+    for k in _ACTION_KEYS:
+        v = parsed.get(k)
+        if not isinstance(v, str) or not v.strip():
+            continue
+        v = v.strip()
+        args: Any = {}
+        for ak in _ARGS_KEYS:
+            if ak in parsed:
+                args = parsed[ak]
+                break
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except (json.JSONDecodeError, TypeError):
+                args = {"text": args} if v == "answer" else {}
+        args = args if isinstance(args, dict) else {}
+        if v in _KNOWN_ACTIONS:
+            return {"thought": parsed.get("thought", ""), "action": v, "args": args}
+        if k in ("tool", "tool_name") and re.fullmatch(r"[a-z][a-z0-9_]*", v):
+            # {"tool": "linear_regression", "params": {...}} → run that library tool
+            return {"thought": parsed.get("thought", ""), "action": "run_tool",
+                    "args": {**({"params": args} if "params" not in args else args), "slug": v}}
+    if isinstance(parsed.get("text"), str) or isinstance(parsed.get("answer"), str):
+        return {"thought": parsed.get("thought", ""), "action": "answer",
+                "args": {"text": parsed.get("text") or parsed.get("answer"), "next": parsed.get("next")}}
+    return parsed
+
+
+_KNOWN_ACTIONS = {"answer", "run_tool", "visualize", "visualize_batch", "generate_viz", "generate_tool", "export_word_report",
+                  "describe_tool", "list_tools", "analyze_image", "load_skill"}
+
+
+def _chart_digest(ch: Dict[str, Any]) -> Dict[str, Any]:
+    """What the user is now looking at, in a few fields — so the model can talk
+    about the chart instead of saying "the chart tool returned no summary"."""
+    pf = ch.get("plotly") if isinstance(ch, dict) else None
+    if isinstance(pf, dict):
+        layout = pf.get("layout") or {}
+        title = layout.get("title")
+        if isinstance(title, dict):
+            title = title.get("text")
+        traces = []
+        for t in (pf.get("data") or [])[:12]:
+            if not isinstance(t, dict):
+                continue
+            ys = t.get("y") if isinstance(t.get("y"), list) else []
+            num = [v for v in ys if isinstance(v, (int, float))]
+            traces.append({"name": t.get("name"), "type": t.get("type", "scatter"), "mode": t.get("mode"),
+                           "points": len(ys), **({"y_min": min(num), "y_max": max(num)} if num else {})})
+        return {"rendered": True, "title": title, "traces": traces,
+                "annotations": [a.get("text") for a in (layout.get("annotations") or []) if isinstance(a, dict)][:8],
+                "shapes": len(layout.get("shapes") or [])}
+    series = []
+    for sr in (ch.get("series") or [])[:12] if isinstance(ch, dict) else []:
+        if isinstance(sr, dict):
+            vals = sr.get("values") or sr.get("y") or []
+            series.append({"name": sr.get("name"), "points": len(vals) if isinstance(vals, list) else None})
+    return {"rendered": True, "title": ch.get("title"), "chart_type": ch.get("chart_type"),
+            "x": ch.get("x") if isinstance(ch.get("x"), str) else ch.get("x_label"), "series": series}
 
 
 def _slugify(name: str) -> str:
@@ -205,8 +347,14 @@ def _format_one_dataset(ds: Dataset, *, primary: bool, brief: bool = False) -> s
         return f"Dataset '{ds.name}' (id={ds.id}, {ds.rows}×{ds.columns}){tag} — columns: {names}"
     head = schema.get("head", [])
     col_lines = [f"  - {c['name']} ({c['dtype']}, n_unique={c.get('n_unique')}, n_missing={c.get('n_missing')})" for c in cols]
+    # The user's own description often says what the columns ARE (units, which are
+    # inputs vs outputs) — e.g. a DOE table where `mass` is a result, not a design
+    # parameter. Without it the agent ranked `mass` among the design parameters.
+    desc = (ds.description or "").strip()
+    desc_line = f"Description: {desc[:300]}\n" if desc else ""
     return (
         f"Dataset '{ds.name}' (id={ds.id}, rows={ds.rows}, columns={ds.columns}){tag}\n"
+        + desc_line +
         f"Schema:\n" + "\n".join(col_lines) + "\n"
         f"First rows: {json.dumps(head[:5], default=str)}"
     )
@@ -290,7 +438,17 @@ def _param_column_candidates(params: Any) -> List[str]:
             for vv in v:
                 walk(vv)
 
-    walk(params or {})
+    # Top-level KEYS are parameter names (column, prominence, window…), never
+    # columns — counting them broke the un-shadowing when a step's output happened
+    # to have a column of that name: find_peaks outputs `prominence`, so the next
+    # find_peaks(column="CL", prominence=…) "needed" CL AND prominence, no frame had
+    # both, and the step failed with "column not found: CL" (首页 w1). Nested keys
+    # (group_aggregate's agg: {column: funcs}) still count.
+    if isinstance(params, dict):
+        for vv in params.values():
+            walk(vv)
+    else:
+        walk(params or {})
     return out
 
 
@@ -413,6 +571,27 @@ def _input_note(ds: Optional[Dataset], df: Any, working: Dict[int, Any],
             "dataset": ds.name, "reduced": reduced, "text": text}
 
 
+def _chart_input_note(ds: Optional[Dataset], df: Any, working: Dict[int, Any], frames: Any,
+                      lineage_state: Dict[Any, Any], src_note: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Which table a chart was drawn from — the same 输入 line run_tool steps get.
+    A chart drawn on a shrunken pipeline head (b1: 2 rows after filtering to
+    cycles 1 and 50) used to look like a normal chart with no hint at all."""
+    if src_note:
+        return {"source": True, "rows": int(len(df)) if df is not None else 0,
+                "dataset": src_note, "text": f"本图改用{src_note}绘制。"}
+    if not isinstance(frames, dict):
+        return None
+    try:
+        note = _input_note(ds, df, working, frames, lineage_state, None, False, failed=False)
+    except Exception:  # noqa: BLE001 — a note must never break a chart
+        return None
+    if note and note.get("text"):
+        # the run_tool advice (add input:"source") does not apply to a chart
+        note["text"] = note["text"].split("如果这一步应当基于全部数据")[0] + (
+            "如果图应当画全部数据,请改用源数据重画。" if note.get("reduced") else "")
+    return note
+
+
 def _read_frame_for_viz(
     ds: Dataset,
     datasets: List[Dataset],
@@ -420,6 +599,7 @@ def _read_frame_for_viz(
     *,
     x: Optional[str],
     y: Optional[Any],
+    frames: Optional[Dict[int, List[Any]]] = None,
 ):
     """Pick the dataframe a PLOT should read from, so a reshaping step can't hide
     the column the user actually asked for.
@@ -447,6 +627,12 @@ def _read_frame_for_viz(
     if head is None or not needed or all(c in head.columns for c in needed):
         return head, None
     # Head (a pipeline stage) lacks the requested columns — find the real source.
+    # 0) an earlier step of THIS turn (newest first): a spectrum computed two steps
+    #    back, then a filter_rows, then "plot the spectrum" — the amplitude column
+    #    lives only in that step's output, not on disk (首页 v2).
+    for label, f in reversed((frames or {}).get(ds.id, [])):
+        if all(c in f.columns for c in needed):
+            return f, f"本轮「{label}」这一步的结果(当前表里没有该列)"
     # 1) the target dataset's ORIGINAL data (only meaningful if the head differs).
     if ds.id in working:
         try:
@@ -567,9 +753,36 @@ async def _execute_action(
     image_ref: Optional[str] = None,  # 本轮附带的图片路径(若有),供 analyze_image 用
     on_progress: Optional[Any] = None,  # generate_tool 的阶段回调(写代码/自测/修复),推给前端
     blocked_tools: Optional[Dict[str, str]] = None,  # skill 工具 slug → skill 名;该 skill 本轮未启用
+    word_report_mode: str = "trial",
+    word_template: Optional[bytes] = None,
 ) -> Dict[str, Any]:
     action = parsed.get("action", "answer")
     args = parsed.get("args", {}) or {}
+
+    if action == "export_word_report":
+        from . import artifacts, storage
+        from .word_report import export_docx
+
+        try:
+            report = await asyncio.to_thread(export_docx, args.get("report"), word_report_mode, word_template)
+        except ValueError as exc:
+            return {"status": "error", "error": str(exc)}
+        if len(report["content"]) > 4 * 1024 * 1024:
+            return {"status": "error", "error": "Word 报告超过 4 MiB，请缩减报告内容。"}
+        path = storage.new_file(storage.scratch_dir(), stem="word_report", suffix=".docx")
+        scratch = {"result_path": str(path)}
+        try:
+            path.write_bytes(report["content"])
+            result = await artifacts.adopt(session, owner_id, scratch, kind="word_report")
+        finally:
+            artifacts.discard_scratch({"result_path": str(path)})
+        if not result.get("artifact_id"):
+            return {"status": "error", "error": "保存 Word 报告失败。"}
+        return {"status": "ok", "kind": "word_report", "summary": {
+            "download_url": f"/api/artifacts/{result['artifact_id']}/export?format=docx",
+            "tables": report["tables"],
+            "charts": report["charts"],
+        }}
 
     # ── 动作①:列出工具(可按 category 过滤)。内置 + 用户/公开算法 ──
     if action == "list_tools":
@@ -620,6 +833,23 @@ async def _execute_action(
         want_source = str(args.get("input") or "").strip().lower() in _SOURCE_INPUT_WORDS
         if want_source and ds is not None:
             df, frame_note = load_dataset_df(ds), None
+            # "Use the source" but a needed column was DERIVED this turn (L_D = CL/CD)
+            # → it only exists in a step's output. Unambiguous: take the newest frame
+            # holding every needed column that is FULL length (首页 w1 hit
+            # "column not found: L_D" here and spent a step recovering).
+            fc = {str(c) for c in df.columns}
+            wanted = [c for c in dict.fromkeys(_param_column_candidates(params))
+                      if any(c in {str(x) for x in f.columns} for _, f in frames.get(ds.id, []))]
+            missing_src = [c for c in wanted if c not in fc]
+            if missing_src:
+                for label, f in reversed(frames.get(ds.id, [])):
+                    cols = {str(x) for x in f.columns}
+                    if all(c in cols for c in wanted) and len(f) >= len(df):
+                        df = f
+                        frame_note = (f"源数据里没有「{'、'.join(missing_src)}」(是本轮算出来的列),"
+                                      f"本步改用含这些列、行数完整的「{label}」的结果运行。")
+                        want_source = False
+                        break
         else:
             # 优先取本轮已变换副本 → 流水线自动接力;但上一步若把表重塑掉(如 group_aggregate
             # 把 120 行压成 3 行),本步要的原始列会被遮蔽 → 回退到磁盘原始数据,见函数注释
@@ -719,6 +949,7 @@ async def _execute_action(
                 )
                 await session.commit()
                 lineage_state[ds.id] = (d.id, d.name)
+                lineage_state.setdefault("__frame_ids", {})[id(out_df)] = d.id   # for 输入选择 options
                 # Advance the cross-turn pipeline head so the NEXT turn keeps
                 # composing on this result instead of re-reading the original.
                 prev = pipeline_state.get(str(ds.id)) or {}
@@ -760,7 +991,8 @@ async def _execute_action(
         ds = _resolve_dataset(datasets, args)
         if ds is None:
             return {"status": "error", "error": "no dataset selected — ask the user to pick one before plotting."}
-        df, src_note = _read_frame_for_viz(ds, datasets, working, x=args.get("x"), y=args.get("y"))
+        df, src_note = _read_frame_for_viz(ds, datasets, working, x=args.get("x"), y=args.get("y"),
+                                            frames=frames if isinstance(frames, dict) else None)
         res = _build_chart(
             df,
             chart_type=args.get("chart_type", "line"),
@@ -771,6 +1003,9 @@ async def _execute_action(
         # Tell the user (via the LLM summary) when we plotted from un-shadowed data.
         if src_note and isinstance(res, dict) and res.get("status") == "ok":
             res.setdefault("summary", {})["plotted_from"] = src_note
+        note = _chart_input_note(ds, df, working, frames, lineage_state, src_note)
+        if note and isinstance(res, dict):
+            res["input_note"] = note
         return res
 
     # ── 动作⑤:批量出图 —— 一次动作产出多张图(每数据集/每列一张) ──
@@ -812,7 +1047,7 @@ async def _execute_action(
         if per == "column":
             # One chart per y-column on the first target dataset.
             ds = targets[0]
-            df, _ = _read_frame_for_viz(ds, datasets, working, x=x, y=y)
+            df, _ = _read_frame_for_viz(ds, datasets, working, x=x, y=y, frames=frames if isinstance(frames, dict) else None)
             if df is None:
                 return {"status": "error", "error": f"could not load dataset '{ds.name}'."}
             ycols = [c for c in (y or []) if c in df.columns]
@@ -825,7 +1060,7 @@ async def _execute_action(
                     chart_labels.append(f"{ds.name}:{col}")
         else:  # per dataset
             for ds in targets:
-                df, _ = _read_frame_for_viz(ds, datasets, working, x=x, y=y)
+                df, _ = _read_frame_for_viz(ds, datasets, working, x=x, y=y, frames=frames if isinstance(frames, dict) else None)
                 if df is None:
                     continue
                 r = _build_chart(df, chart_type=chart_type, x=x, y=y, title=_pfx(ds.name))
@@ -836,11 +1071,16 @@ async def _execute_action(
         if not charts:
             return {"status": "error",
                     "error": "批量出图没有产生任何图 —— 检查列名是否存在、所选数据集是否有数值列。"}
-        return {
+        out = {
             "status": "ok", "kind": "chart_batch", "charts": charts,
             "summary": {"type": "chart_batch", "n_charts": len(charts), "per": per,
                         "labels": chart_labels},
         }
+        if len(targets) == 1 or per == "column":
+            note = _chart_input_note(targets[0], df, working, frames, lineage_state, None)
+            if note:
+                out["input_note"] = note
+        return out
 
     # ── 动作⑥:AI 现写图表代码 —— visualize 表达不了的图(雷达/热力/3D…) ──
     if action == "generate_viz":
@@ -855,7 +1095,12 @@ async def _execute_action(
         # formula-like description, which _generate_viz decides.
         if ds is None:
             return await _generate_viz(description, None, None, llm)
-        return await _generate_viz(description, _viz_frame(ds, working), ds, llm)
+        vdf = _viz_frame(ds, working)
+        res = await _generate_viz(description, vdf, ds, llm)
+        note = _chart_input_note(ds, vdf, working, frames, lineage_state, None)
+        if note and isinstance(res, dict):
+            res["input_note"] = note
+        return res
 
     # ── 动作:看图 —— 分析用户附带的图片(问答 or 把曲线数字化成数据集)──
     if action == "analyze_image":
@@ -1392,16 +1637,252 @@ def _llm_result_view(result: Dict[str, Any]) -> Dict[str, Any]:
     kind = result.get("kind")
     if kind == "chart":
         ch = result.get("chart") or {}
-        return {"status": result.get("status"), "kind": "chart",
-                "chart_title": ch.get("title"), "x": ch.get("x"), "y": ch.get("y"),
+        view = {"status": result.get("status"), "kind": "chart",
+                "chart_title": ch.get("title"), "x": ch.get("x") if isinstance(ch.get("x"), str) else None,
+                "y": ch.get("y") if isinstance(ch.get("y"), str) else None,
                 "summary": result.get("summary")}
+        if result.get("input_note"):
+            view["input_note"] = result["input_note"].get("text")
+        if not result.get("summary"):
+            view["drawn"] = _chart_digest(ch)
+            view["note"] = "图已经渲染给用户（内容见 drawn）。直接据此作答，不要说接口没返回摘要，也不要让用户自己核对。"
+        return view
     if kind == "chart_batch":
         s = result.get("summary") or {}
         return {"status": result.get("status"), "kind": "chart_batch",
+                **({"input_note": result["input_note"].get("text")} if result.get("input_note") else {}),
                 "n_charts": s.get("n_charts") or len(result.get("charts") or []),
                 "per": s.get("per"), "labels": s.get("labels"),
                 "note": "已为用户渲染了这些图,请用一句话总结要点,不要声称还要再画。"}
     return result
+
+
+# ── 链式输入 · 第 3 层：输入有歧义时让用户选 ────────────────────────────────
+# 需要完整序列的步骤（画曲线、频谱、滤波平滑、找峰、插值）却接在一张被筛得只剩零散几行的
+# 表上 —— 不会报错，只会悄悄算错（首页 b1：筛出第 1、50 圈两行，再画"随圈数变化"的曲线）。
+# 判定刻意收窄：输入行数不到来源表的 1/10、来源表 ≥ 30 行、并且这几行在来源表里**不连续**
+# （连续的一段是有意放大局部，如 v2 只看 45–55 Hz 的频谱，放行）。
+def _load_zh_algo() -> Dict[str, str]:
+    try:
+        from pathlib import Path as _P
+        return json.loads((_P(__file__).resolve().parents[1] / "a2a" / "algo_names_zh.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+_ZH_ALGO: Dict[str, str] = _load_zh_algo()
+
+_SEQUENCE_SLUGS = {"fft_frequency_analysis", "savgol_filter", "moving_average", "median_filter",
+                   "gaussian_filter", "butterworth_filter", "find_peaks", "mark_peaks", "interpolate",
+                   "channel_check"}
+
+
+def _needs_full_series(action: str, args: Dict[str, Any]) -> bool:
+    if action == "visualize":
+        return str(args.get("chart_type") or "line").lower() in ("line", "scatter", "area", "")
+    if action == "generate_viz":
+        return True
+    if action == "run_tool":
+        return str(args.get("slug") or "") in _SEQUENCE_SLUGS and \
+            str(args.get("input") or "").strip().lower() not in _SOURCE_INPUT_WORDS
+    return False
+
+
+def _positions(child: Any, parent: Any) -> Optional[List[int]]:
+    """Row positions of `child` inside `parent`, matched on the columns they share."""
+    try:
+        cols = [c for c in child.columns if c in parent.columns]
+        if not cols or len(child) == 0:
+            return None
+        key = lambda df: df[cols].round(9).astype(str).agg("|".join, axis=1)  # noqa: E731
+        index: Dict[str, int] = {}
+        for i, k in enumerate(key(parent)):
+            index.setdefault(k, i)
+        pos = [index.get(k) for k in key(child)]
+        return None if any(p is None for p in pos) else sorted(pos)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _shrunken_input(df: Any, ds: Optional[Dataset], working: Dict[int, Any], frames: Dict[int, List[Any]]):
+    """(parent_label, parent_df) when `df` is a scattered handful of rows picked out
+    of a much bigger table this turn has (or the source); else None."""
+    if ds is None or df is None or ds.id not in working:
+        return None
+    try:
+        n = len(df)
+        original = load_dataset_df(ds)
+    except Exception:  # noqa: BLE001
+        return None
+    pool = [(lbl, f) for lbl, f in reversed(frames.get(ds.id, [])) if f is not df] + [(f"源数据「{ds.name}」", original)]
+    for label, f in pool:
+        if len(f) < 30 or n * 10 > len(f) or not set(map(str, df.columns)) <= set(map(str, f.columns)):
+            continue
+        pos = _positions(df, f)
+        if pos is None:
+            continue
+        if pos[-1] - pos[0] + 1 == len(pos):      # one contiguous block → a deliberate zoom
+            return None
+        return label, f
+    return None
+
+
+def _choice_options(ds: Dataset, df: Any, parent_label: str, parent: Any,
+                    lineage_state: Dict[Any, Any]) -> List[Dict[str, Any]]:
+    ids = lineage_state.get("__frame_ids") or {}
+
+    def opt(df_, label, recommended):
+        did = ids.get(id(df_))
+        if did is None and label.startswith("源数据"):
+            did = ds.id
+        if did is None:
+            return None
+        cols = [str(c) for c in df_.columns]
+        return {"dataset_id": did, "label": label, "rows": int(len(df_)), "columns": cols[:6] + (["…"] if len(cols) > 6 else []),
+                "recommended": recommended}
+    head_label = (lineage_state.get(ds.id) or (None, "上一步的结果"))[1]
+    out = [o for o in (opt(parent, parent_label if parent_label.startswith("源数据") else f"「{parent_label}」的结果", True),
+                       opt(df, f"「{head_label}」的结果", False)) if o]
+    return out
+
+
+async def _answer_so_far(llm: LLMClient, user_message: str, completed: List[Dict[str, Any]], reason: str) -> str:
+    """What the finished steps already show, before stopping to ask."""
+    if not completed:
+        return ""
+    blocks = []
+    for i, c in enumerate(completed, 1):
+        blocks.append(f"### 步骤 {i}：{_step_label(c)}\n" + json.dumps(_llm_result_view(c["result"]), ensure_ascii=False, default=str)[:2000])
+    try:
+        text = (await llm.chat([
+            {"role": "system", "content": _WRAPUP_SYSTEM + "下一步需要用户先确认用哪份数据，所以只总结已经算出的结果，不要编造还没算的部分。"},
+            {"role": "user", "content": f"用户的问题：\n{user_message}\n\n已完成的计算结果：\n\n" + "\n\n".join(blocks)[:10000]
+                                        + f"\n\n暂停的原因：{reason}"},
+        ], temperature=0.2, max_tokens=1500, thinking=False)).strip()
+    except Exception:  # noqa: BLE001
+        text = ""
+    if text.startswith("{"):
+        try:
+            text = str(((_safe_parse_json(text).get("args") or {}).get("text")) or text)
+        except Exception:  # noqa: BLE001
+            pass
+    return text
+
+
+# ── 收尾作答（A2A适配方案-1 · 第 2 节 L3）──────────────────────────────────
+# 模型调用失败 / 步数用完 / 断路器触发时，前面几步的计算往往已经做完了。与其只给
+# 一句报错盖掉它们，不如用已完成的结果组织一个结论，并写明哪些没做完。
+_CONTINUE_PROMPT = (
+    "你上一条回复因为长度限制被截断了。请紧接着断开的地方继续输出剩余内容：就像把同一段文字接着写下去，"
+    "直接从断点的下一个字符开始；不要重新输出 JSON 的开头，不要重复已经输出的部分，不要加任何解释或前言。"
+)
+
+
+def _stitch_continuation(pieces: List[str]) -> str:
+    """Join a reply cut off at the token limit with its continuation(s).
+
+    Asked to "continue", a model either goes on from the cut (plain string
+    concatenation is right) or — trained to always answer in our JSON — starts
+    a fresh {"action":"answer","args":{"text": …}} holding only the rest. Joined
+    naively the parser then found that second object and the user got only the
+    second half of the answer (seen on deepseek-v4-flash)."""
+    out = pieces[0]
+    for cont in pieces[1:]:
+        body = re.sub(r"^```(?:json)?", "", cont.strip()).strip()
+        obj = None
+        if body.startswith("{"):
+            try:
+                obj = _safe_parse_json(body)
+            except Exception:  # noqa: BLE001
+                obj = None
+        if isinstance(obj, dict) and isinstance((obj.get("args") or {}).get("text"), str):
+            head_text = _extract_partial_answer(out)
+            args = dict(obj["args"])
+            tail = args["text"]
+            # a model that rewrote the WHOLE answer instead of continuing it
+            args["text"] = tail if head_text and tail.startswith(head_text[:40]) else head_text + tail
+            out = json.dumps({"thought": obj.get("thought") or _extract_partial_thought(out),
+                              "action": "answer", "args": args}, ensure_ascii=False)
+        else:
+            out += cont
+    return out
+_WRAPUP_SYSTEM = (
+    "你是工程数据分析助手。根据下面已经完成的计算结果，直接回答用户的问题。要求：只使用给出的结果里的"
+    "数字，不要编造；用与用户相同的语言、Markdown 格式，先给结论；结果不足以完整回答时，说明还缺什么。"
+    "只输出回答正文。"
+)
+
+
+def _account_problem(e: Exception) -> str:
+    """Errors no retry can fix — the provider refuses the account itself."""
+    m = str(e)
+    if "HTTP 402" in m or "Insufficient Balance" in m or "insufficient_balance" in m or "insufficient_quota" in m:
+        return "大模型账户余额不足"
+    if "HTTP 401" in m or "invalid_api_key" in m or "Authentication Fails" in m:
+        return "大模型密钥无效"
+    return ""
+
+
+def _account_answer(problem: str, completed: List[Dict[str, Any]]) -> str:
+    fix = ("请到模型服务商处充值，或在「设置 → 大模型配置」里换一个可用的密钥后重发。" if "余额" in problem
+           else "请在「设置 → 大模型配置」里检查或更换密钥后重发。")
+    if not completed:
+        return f"**{problem}**，这次没能开始分析。{fix}"
+    lines = [f"**{problem}**，分析没能继续。{fix}", "", "已经完成的计算结果："]
+    for i, c in enumerate(completed, 1):
+        r = c["result"]
+        summ = r.get("summary")
+        body = (json.dumps(summ, ensure_ascii=False, default=str)[:400] if summ
+                else "已生成图表" if r.get("kind") in ("chart", "chart_batch") else "已完成")
+        lines.append(f"{i}. **{_step_label(c)}**：{body}")
+    return "\n".join(lines)
+
+
+def _step_label(c: Dict[str, Any]) -> str:
+    r = c.get("result") or {}
+    return str((r.get("provenance") or {}).get("label") or c.get("label") or "计算步骤")
+
+
+async def _wrap_up(llm: LLMClient, user_message: str, completed: List[Dict[str, Any]],
+                   reason: str, fallback_text: str) -> AsyncIterator[AgentStep]:
+    if not completed:
+        yield AgentStep(kind="final", payload={"text": fallback_text, "error": True})
+        return
+    yield AgentStep(kind="progress", payload={"phase": "wrapup", "msg": "根据已完成的计算整理结论"})
+    blocks: List[str] = []
+    total = 0
+    for i, c in enumerate(completed, 1):
+        b = f"### 步骤 {i}：{_step_label(c)}\n" + json.dumps(_llm_result_view(c["result"]), ensure_ascii=False, default=str)[:2500]
+        if total + len(b) > 12000:
+            break
+        blocks.append(b)
+        total += len(b)
+    msgs = [
+        {"role": "system", "content": _WRAPUP_SYSTEM},
+        {"role": "user", "content": f"用户的问题：\n{user_message}\n\n已完成的计算结果：\n\n" + "\n\n".join(blocks)
+                                    + f"\n\n分析没能继续的原因：{reason}"},
+    ]
+    text = ""
+    try:
+        text = (await llm.chat(msgs, temperature=0.2, max_tokens=2000, thinking=False)).strip()
+    except Exception:  # noqa: BLE001 — fall through to the template below
+        text = ""
+    if text.startswith("{"):
+        try:   # a model that still answers in the agent's JSON protocol
+            text = str(((_safe_parse_json(text).get("args") or {}).get("text")) or text)
+        except Exception:  # noqa: BLE001
+            pass
+    if not text:
+        lines = ["模型没能组织出完整结论，下面是已经完成的计算结果："]
+        for i, c in enumerate(completed, 1):
+            r = c["result"]
+            summ = r.get("summary")
+            body = (json.dumps(summ, ensure_ascii=False, default=str)[:400] if summ
+                    else "已生成图表" if r.get("kind") in ("chart", "chart_batch") else "已完成")
+            lines.append(f"{i}. **{_step_label(c)}**：{body}")
+        text = "\n".join(lines)
+    text += f"\n\n> 说明：分析没有全部完成（{reason}），以上结论只基于已完成的步骤。"
+    yield AgentStep(kind="final", payload={"text": text, "partial": True, "unfinished": [reason]})
 
 
 async def run_turn(
@@ -1420,6 +1901,10 @@ async def run_turn(
     skill_catalog: Optional[List[Any]] = None,   # the user's other active skills (recommend only)
     turn_ctx: Optional[Dict[str, Any]] = None,   # caller-owned: run group / statuses of this turn (改进清单-3 · D1a)
     conversation_id: Optional[int] = None,
+    pin_input: bool = False,      # the user picked the input data explicitly → don't resume a prior pipeline head
+    interactive: bool = True,     # False for A2A: never stop to ask, take the recommended input
+    word_report_mode: Optional[str] = None,
+    word_template: Optional[bytes] = None,
 ) -> AsyncIterator[AgentStep]:
     """Execute one chat turn: keep looping until the agent produces an `answer`
     action or exhausts max_steps. Yields a sequence of AgentStep events.
@@ -1457,7 +1942,7 @@ async def run_turn(
     # deleted/GC'd is dropped silently (the pipeline just restarts from source).
     pipeline_notes: List[str] = []
     resumed: List[Dict[str, Any]] = []
-    for ds in datasets:
+    for ds in ([] if pin_input else datasets):
         entry = pipeline_state.get(str(ds.id))
         head_id = (entry or {}).get("head_id")
         if not head_id:
@@ -1475,6 +1960,7 @@ async def run_turn(
             continue
         working[ds.id] = df_head
         lineage_state[ds.id] = (head_ds.id, head_ds.name)
+        lineage_state.setdefault("__frame_ids", {})[id(df_head)] = head_ds.id
         # A step reading this frame depends on a PRIOR turn's intermediate.
         lineage_state.setdefault("__refs", {})[id(df_head)] = (
             df_head, {"kind": "dataset", "dataset_id": head_ds.id, "prior_turn": True})
@@ -1518,6 +2004,15 @@ async def run_turn(
         + "\n\nIf none of the above fits, use `generate_tool` with a precise description."
     )
     skills = list(skills or [])
+    word_requested = word_report_mode is not None or bool(re.search(
+        r"(?:导出|输出|生成|下载|做成|写成|转成|保存为).{0,16}(?:word|docx)(?![a-z0-9_])|"
+        r"(?<![a-z0-9_])(?:word|docx).{0,12}(?:格式|报告|导出|下载)",
+        user_message, re.I,
+    )) or (
+        any(s.slug == "word_analysis_report" for s in skills)
+        and bool(re.search(r"(?:导出|输出|生成|下载).{0,12}报告", user_message))
+    )
+    word_retry = False
     skill_catalog = list(skill_catalog or [])
     if skills or skill_catalog:
         from .skills import prompt_section
@@ -1545,9 +2040,46 @@ async def run_turn(
             "把曲线读成一份新数据集,之后就能像普通数据一样分析/画图/跑算法。\n"
             "不要用 parse_image_to_df 或让用户去数据集页上传——图已经在这轮里了。"
         )
+    # ── 上下文预算：历史按额度裁剪，长对话不再因超出模型上下文而每轮失败 ──
+    from ..core.config import get_settings as _get_settings
+    from . import context_budget as CB
+    _cfg = _get_settings()
+    step_max = max(256, int(_cfg.llm_step_max_tokens or 2000))
+    try:
+        thinking_room = _cfg.llm_thinking_headroom if llm._thinking_on() else 0   # reasoning counts against the window
+    except Exception:  # noqa: BLE001 — test doubles / providers without the hook
+        thinking_room = 0
+    ctx_budget = CB.input_budget(int(_cfg.llm_context_tokens or 64000), step_max, thinking_room)
+    fixed = CB.messages_tokens([{"content": system_msg}, {"content": user_message}])
+    # history gets at most 60 % of the budget — the rest is room for this turn's tool steps
+    history, hinfo = CB.fit_history(history, max(0, int(ctx_budget * 0.6) - fixed))
     messages: List[Dict[str, str]] = [{"role": "system", "content": system_msg}]
     messages.extend(history)
     messages.append({"role": "user", "content": user_message})
+    if word_requested:
+        structure = (
+            "报告章节依次包含试验目的、试验对象与工况、数据处理方法、结果与讨论、结论。"
+            "摘要通过 summary 提供，局限通过 limitations 提供。来源不详的工况注明资料未提供。"
+            if word_report_mode in (None, "trial")
+            else "尽量保留当前分析的章节结构和内容。"
+        )
+        messages.append({"role": "user", "content": (
+            '请使用 {"action":"export_word_report","args":{"report":{...}}} 真正导出。'
+            "报告对象需要 title、summary（数组）、sources（数组）和 sections（数组）。"
+            "每个章节需要 title 和正文 paragraphs（数组）、table 或 chart。"
+            "使用已核验的分析结果，缺少图表实测值时用文字或表格。下载链接由系统生成。"
+            + structure
+        )})
+    head = len(messages)          # where this turn's own steps start
+    turn_compacted = False
+    overflow_retries = 0
+    if hinfo["shortened"] or hinfo["dropped"]:
+        parts = ([f"省略了最早的 {hinfo['dropped']} 条"] if hinfo["dropped"] else []) + \
+                ([f"精简了 {hinfo['shortened']} 条较早的内容"] if hinfo["shortened"] else [])
+        yield AgentStep(kind="progress", payload={
+            "phase": "context", "msg": "对话较长，为不超出模型上下文，" + "、".join(parts),
+            "dropped": hinfo["dropped"], "shortened": hinfo["shortened"],
+        })
 
     model_label = getattr(llm, "model", None) or "LLM"
     # Tracks whether we've already nudged the model to reformat a non-JSON
@@ -1570,6 +2102,11 @@ async def run_turn(
     # …and the other half of "hit step limit with no answer": steps that all
     # SUCCEED but repeat identically, so the failure counter never fires.
     repeat_counts: Dict[str, int] = {}
+    # Token 用完 / 模型出错的分级兜底（A2A适配方案-1 · 第 2 节）：L1 截断但有内容 → 从断处
+    # 续写；L2 空回复 → llm.stream 内部关思考、放大额度重试；L3 仍失败 / 步数用完 / 断路器
+    # → 用已完成的计算结果收尾作答（_wrap_up），不再只给一句报错。
+    completed: List[Dict[str, Any]] = []     # 成功的计算步骤，收尾作答的依据
+    llm_retry_used = False
 
     # ── 新附图 → 确定性地先看一次图 ──────────────────────────────────────
     # 主对话是文本模型,看不见图,常常不主动调 analyze_image、甚至否认有图。
@@ -1618,6 +2155,13 @@ async def run_turn(
     # ║ LLM 只要不输出 answer,循环就把工具结果喂回去继续 —— 这就是自主性。 ║
     # ╚══════════════════════════════════════════════════════════════════════╝
     for step_no in range(max_steps):
+        # 本轮步骤越积越多（每步回灌工具结果）→ 超预算就先精简较早步骤的结果
+        _changed, head = CB.compact_turn(messages, head, ctx_budget)
+        if _changed and not turn_compacted:
+            turn_compacted = True
+            yield AgentStep(kind="progress", payload={
+                "phase": "context", "step": step_no + 1, "msg": "本轮步骤较多，较早步骤的结果已精简，以免超出模型上下文",
+            })
         # 阶段1 ── 心跳:在调用 LLM 之前就发,UI 立刻显示"正在调用",
         #          即使模型要 5-30s 才吐第一个 token 也不会是死寂的转圈。
         yield AgentStep(kind="progress", payload={
@@ -1634,16 +2178,50 @@ async def run_turn(
             # Stream tokens so the agent's reasoning shows up live (no blank
             # "思考中" spinner). We still accumulate the full text and parse the
             # JSON action exactly as before once the stream completes.
-            async for delta in llm.stream(messages, temperature=0.2, max_tokens=2000):
-                raw += delta
-                partial = _extract_partial_thought(raw)
-                if partial and partial != last_thought:
-                    last_thought = partial
-                    yield AgentStep(kind="thought_delta", payload={"text": partial, "step": step_no + 1})
-                ans = _extract_partial_answer(raw)
-                if ans and ans != last_answer:
-                    last_answer = ans
-                    yield AgentStep(kind="answer_delta", payload={"text": ans, "step": step_no + 1})
+            info: Dict[str, Any] = {}
+            cont_msgs = messages
+            pieces: List[str] = []
+            # L1 截断处理（实测 deepseek-v4-flash）：让模型"从断处续写"不可靠——它常重复、
+            # 改写或重新起一个 JSON。所以第一次截断时放大到 3 倍额度把这一步整体重新生成；
+            # 仍被截断（极少）才续写，并由 _stitch_continuation 拼接。
+            for _cont in range(3):     # 0 = 正常；1 = 放大额度重新生成；2 = 续写
+                _start = len(raw)
+                try:
+                    async for delta in llm.stream(cont_msgs, temperature=0.2,
+                                                  max_tokens=step_max if _cont == 0 else step_max * 3, info=info):
+                        raw += delta
+                        partial = _extract_partial_thought(raw)
+                        if partial and partial != last_thought:
+                            last_thought = partial
+                            yield AgentStep(kind="thought_delta", payload={"text": partial, "step": step_no + 1})
+                        ans = _extract_partial_answer(raw)
+                        if ans and ans != last_answer and not word_requested:
+                            last_answer = ans
+                            yield AgentStep(kind="answer_delta", payload={"text": ans, "step": step_no + 1})
+                except Exception:
+                    if _cont == 0:
+                        raise
+                    break          # 续写失败：保留已有内容往下走
+                finally:
+                    pieces.append(raw[_start:])
+                if info.get("finish") != "length" or not raw.strip() or _cont == 2:
+                    break
+                info = {}
+                if _cont == 0:
+                    yield AgentStep(kind="progress", payload={
+                        "phase": "wrapup", "step": step_no + 1, "msg": "回复较长被截断，加大额度重新生成这一步",
+                    })
+                    raw, pieces = "", []                  # regenerate from scratch on the same messages
+                    last_thought = last_answer = ""
+                    cont_msgs = messages
+                else:
+                    yield AgentStep(kind="progress", payload={
+                        "phase": "wrapup", "step": step_no + 1, "msg": "回复仍然很长，接着断处继续生成",
+                    })
+                    cont_msgs = messages + [{"role": "assistant", "content": raw},
+                                            {"role": "user", "content": _CONTINUE_PROMPT}]
+            if len(pieces) > 1:
+                raw = _stitch_continuation(pieces)
         except Exception as e:
             dt = time.monotonic() - t0
             yield AgentStep(kind="progress", payload={
@@ -1651,14 +2229,44 @@ async def run_turn(
                 "ok": False, "duration_s": round(dt, 2), "error": f"{type(e).__name__}: {e}",
                 "msg": f"{model_label} failed after {dt:.1f}s: {type(e).__name__}",
             })
+            if CB.is_context_overflow(e) and overflow_retries < 3:
+                # The provider says the prompt is too long: shrink the budget — to the
+                # window it names, else halve what we sent — compact, retry (≤ 3 times).
+                overflow_retries += 1
+                lim = CB.stated_limit(e)
+                sent = CB.messages_tokens(messages)
+                new_budget = CB.input_budget(lim, step_max, thinking_room) if lim else int(sent * 0.5)
+                ctx_budget = max(1500, min(int(sent * 0.85), new_budget))
+                _, head = CB.compact_turn(messages, head, ctx_budget)
+                yield AgentStep(kind="progress", payload={
+                    "phase": "context", "step": step_no + 1,
+                    "msg": "对话超出了模型的上下文长度，已压缩较早的内容后重试",
+                })
+                continue
+            account = _account_problem(e)
+            if not llm_retry_used and not account:
+                llm_retry_used = True
+                yield AgentStep(kind="progress", payload={
+                    "phase": "wrapup", "step": step_no + 1, "msg": "模型这一步没有成功，自动重试一次",
+                })
+                await asyncio.sleep(2.0)
+                continue
             empty = "没有返回任何内容" in str(e)
-            yield AgentStep(kind="final", payload={
-                "text": (f"**模型这一步没有给出回答**（{e}）。通常是思考过长被截断，直接重发一次即可。"
-                         if empty else
-                         f"**LLM call failed:** {type(e).__name__}: {e}\n\n"
-                         f"Check your provider settings (DeepSeek / Qwen / OpenAI key & base URL) in the Settings page."),
-                "error": True,
-            })
+            if account:
+                # Retrying or a wrap-up call can't help: the account itself is refused.
+                yield AgentStep(kind="final", payload={
+                    "text": _account_answer(account, completed), "error": not completed,
+                    **({"partial": True, "unfinished": [account]} if completed else {}),
+                })
+                return
+            async for st in _wrap_up(
+                llm, user_message, completed, "模型调用失败" if not empty else "模型没有返回内容",
+                (f"**模型这一步没有给出回答**（{e}）。通常是思考过长被截断，直接重发一次即可。"
+                 if empty else
+                 f"**LLM call failed:** {type(e).__name__}: {e}\n\n"
+                 f"Check your provider settings (DeepSeek / Qwen / OpenAI key & base URL) in the Settings page."),
+            ):
+                yield st
             return
 
         dt = time.monotonic() - t0
@@ -1670,21 +2278,50 @@ async def run_turn(
 
         # A whitespace-only reply must never become an empty answer bubble.
         if not raw.strip():
-            yield AgentStep(kind="final", payload={
-                "text": "**模型这一步没有给出回答**（返回为空）。直接重发一次即可。", "error": True,
-            })
+            if not llm_retry_used:
+                llm_retry_used = True
+                yield AgentStep(kind="progress", payload={
+                    "phase": "wrapup", "step": step_no + 1, "msg": "模型返回为空，自动重试一次",
+                })
+                continue
+            async for st in _wrap_up(llm, user_message, completed, "模型返回为空",
+                                     "**模型这一步没有给出回答**（返回为空）。直接重发一次即可。"):
+                yield st
             return
 
         # 阶段3 ── 解析 JSON。失败时进入「自愈第①②层」(纯散文 / 半结构化)。
         try:
             parsed = _safe_parse_json(raw)
         except Exception:
+            if re.search(r'["\']action["\']\s*:\s*["\']export_word_report["\']', raw):
+                if reformat_attempted:
+                    yield AgentStep(kind="final", payload={
+                        "text": "Word 报告未生成。模型两次返回的导出参数都无法读取，请重试导出。",
+                        "error": True,
+                    })
+                    return
+                reformat_attempted = True
+                yield AgentStep(kind="progress", payload={
+                    "phase": "wrapup", "step": step_no + 1, "msg": "Word 报告参数有误，正在重新整理",
+                })
+                messages.extend([
+                    {"role": "assistant", "content": raw},
+                    {"role": "user", "content": (
+                        '重新发送完整的 {"action":"export_word_report","args":{"report":{...}}}。'
+                        "只输出合法 JSON。图表 values 只能用工具已经返回的数值列表，"
+                        "不能写 Python 表达式、变量或推导式。没有现成数值时去掉该节的 chart，"
+                        "保留已有证据的文字或表格。"
+                    )},
+                ])
+                continue
             # Fast path: if the reply is plainly a natural-language answer (no JSON
             # object, no tool-call intent), just use it — skip the reformat round-
             # trip entirely. Models that don't strictly follow the JSON protocol
             # (e.g. deepseek-flash) answer conversational questions in prose, and
             # re-asking only burns a whole slow LLM call of latency.
-            if "{" not in raw and not re.search(
+            if "{" not in raw and (word_requested or re.search(r'https?://[^\s)]*\.docx\b', raw, re.I)):
+                parsed = {"action": "answer", "args": {"text": raw.strip()}}
+            elif "{" not in raw and not re.search(
                 r"\b(run_tool|generate_tool|generate_viz|visualize|list_tools|describe_tool)\b", raw,
             ):
                 yield AgentStep(kind="final", payload={"text": raw.strip()})
@@ -1694,7 +2331,7 @@ async def run_turn(
             # Otherwise it looks half-structured — self-heal:
             #   1st offence → nudge it once to resend as JSON (a visible llm_call step).
             #   still broken → present the prose verbatim rather than an error.
-            if not reformat_attempted:
+            elif not reformat_attempted:
                 reformat_attempted = True
                 yield AgentStep(kind="progress", payload={
                     "phase": "tool_done", "step": step_no + 1, "ok": True,
@@ -1708,9 +2345,15 @@ async def run_turn(
                     "— output ONLY that JSON object, nothing else."
                 )})
                 continue
-            yield AgentStep(kind="final", payload={"text": raw.strip()})
-            return
+            else:
+                yield AgentStep(kind="final", payload={"text": raw.strip()})
+                return
 
+        if not (isinstance(parsed, dict) and "action" in parsed):
+            normalized = _normalize_action(parsed)
+            if not normalized.get("action"):
+                logging.getLogger(__name__).warning("agent reply without an action: %s", raw.strip()[:600])
+            parsed = normalized if isinstance(normalized, dict) else {}
         action = parsed.get("action", "answer")
 
         # HARD OVERRIDE: an image is attached this turn, but the (text-only) agent
@@ -1741,6 +2384,24 @@ async def run_turn(
         # 阶段4 ── 终止条件:LLM 给出 answer 就收尾。空答案进入「自愈第③层」。
         if action == "answer":
             answer_text = (parsed.get("args", {}) or {}).get("text", "") or ""
+            claimed_download = re.search(
+                r'https?://[^\s)]*\.docx\b|/api/artifacts/\d+/export\?format=docx',
+                answer_text, re.I,
+            )
+            if word_requested or claimed_download:
+                if word_retry:
+                    yield AgentStep(kind="final", payload={
+                        "text": "Word 报告还未生成。请确认对话中已有可用于报告的分析结果，再重试导出。",
+                        "error": True,
+                    })
+                    return
+                word_retry = True
+                messages.append({"role": "user", "content": (
+                    '刚才没有生成文件。请输出 {"action":"export_word_report","args":{"report":{...}}}。'
+                    "仅使用已有分析结果，填写 title、summary、sources 和 sections。"
+                    "缺少图表数据时省略 chart，下载链接由系统提供。"
+                )})
+                continue
             if not answer_text.strip():
                 # The model produced a contentless answer (blank bubble). Nudge it
                 # ONCE for a real reply; if it's still empty, emit a helpful
@@ -1753,10 +2414,11 @@ async def run_turn(
                     })
                     messages.append({"role": "assistant", "content": raw})
                     messages.append({"role": "user", "content": (
-                        "你上一条回复的 answer.text 是空的。请用与用户相同的语言,给出一个"
-                        "有实际内容的回答(JSON: {\"thought\":\"...\",\"action\":\"answer\","
-                        "\"args\":{\"text\":\"...\"}})。如果用户的需求不清楚,就在 text 里"
-                        "用一句话反问澄清。只输出该 JSON。"
+                        "你上一条回复既没有可执行的动作，answer.text 也是空的。如果用户要的是画图、计算、"
+                        "筛选这类操作，请直接输出一个调用工具的 JSON 动作（例如 {\"thought\":\"...\","
+                        "\"action\":\"generate_viz\",\"args\":{...}}），一次只输出一个动作；如果只是提问，"
+                        "就用与用户相同的语言回答（{\"thought\":\"...\",\"action\":\"answer\","
+                        "\"args\":{\"text\":\"...\"}}）；需求不清楚时在 text 里用一句话反问。只输出该 JSON。"
                     )})
                     continue
                 yield AgentStep(kind="final", payload={"text": (
@@ -1794,10 +2456,57 @@ async def run_turn(
         # 阶段5 ── 执行动作:非 answer 的动作都交给 _execute_action 分发器。
         #          全程发 tool_call / tool_start / tool_done / tool_result 事件,
         #          对应记忆里的铁律「没有静默步骤」。
+        # 输入选择（第 3 层）：需要完整序列的步骤接在零散的几行上 → 网页端停下来问；A2A 用推荐的继续
+        auto_input_note = ""
+        _args = parsed.get("args") or {}
+        if _needs_full_series(action, _args):
+            _ds = _resolve_dataset(datasets, _args)
+            try:
+                if action == "run_tool":
+                    _in, _ = _read_frame_for_tool(_ds, working, frames, _args.get("params") or {})
+                elif action == "visualize":
+                    _in, _ = _read_frame_for_viz(_ds, datasets, working, x=_args.get("x"), y=_args.get("y"), frames=frames) \
+                        if _ds is not None else (None, None)
+                else:
+                    _in = _viz_frame(_ds, working) if _ds is not None else None
+            except Exception:  # noqa: BLE001
+                _in = None
+            _sh = _shrunken_input(_in, _ds, working, frames)
+            if _sh is not None:
+                parent_label, parent = _sh
+                step_name = ("画图" if action in ("visualize", "generate_viz")
+                             else (_ZH_ALGO.get(str(_args.get("slug"))) or str(_args.get("slug"))))
+                head_label = (lineage_state.get(_ds.id) or (None, "上一步的结果"))[1]
+                reason = (f"「{step_name}」需要完整的序列，但当前输入「{head_label}」只有 {len(_in)} 行"
+                          f"（{parent_label if parent_label.startswith('源数据') else '「' + parent_label + '」的结果'}有 {len(parent)} 行），"
+                          f"而且是零散的几行，直接算只会用到这 {len(_in)} 行。")
+                options = _choice_options(_ds, _in, parent_label, parent, lineage_state)
+                # The user already picked the data this turn (pin_input): never ask again —
+                # if they picked a smaller table on purpose, respect it; if they picked the
+                # full data and the model re-filtered anyway, quietly go back to the full data.
+                user_kept_small = pin_input and bool(datasets) and datasets[0].id != _ds.id
+                if user_kept_small:
+                    _sh = None
+                elif interactive and not pin_input and len(options) >= 2:
+                    yield AgentStep(kind="progress", payload={"phase": "input_choice", "step": step_no + 1, "msg": "需要确认用哪份数据继续"})
+                    so_far = await _answer_so_far(llm, user_message, completed, reason)
+                    yield AgentStep(kind="final", payload={
+                        "text": so_far or "还没有算出结果。",
+                        "input_choice": {"question": f"{step_name}该用哪份数据？", "reason": reason + "选一份数据，从这一步接着算。",
+                                         "step": step_name, "options": options, "ask": user_message},
+                    })
+                    return
+            if _sh is not None:
+                # non-interactive (A2A), user already chose the full data, or nothing to
+                # offer: continue on the recommended data
+                working[_ds.id] = parent
+                auto_input_note = (f"{step_name}改用{parent_label if parent_label.startswith('源数据') else '「' + parent_label + '」的结果'}"
+                                   f"（{len(parent)} 行）：上一步的结果只有 {len(_in)} 行，不足以{step_name}。")
+                yield AgentStep(kind="progress", payload={"phase": "input", "step": step_no + 1, "msg": auto_input_note})
         yield AgentStep(kind="tool_call", payload={"action": action, "args": parsed.get("args", {})})
         yield AgentStep(kind="progress", payload={
             "phase": "tool_start", "step": step_no + 1, "action": action,
-            "msg": f"running {action}…",
+            "msg": "正在生成 Word 报告" if action == "export_word_report" else f"running {action}…",
         })
         t1 = time.monotonic()
         try:
@@ -1837,6 +2546,7 @@ async def run_turn(
                     session=session, llm=llm, owner_id=owner_id, datasets=datasets, parsed=parsed,
                     working=working, frames=frames, lineage_state=lineage_state, pipeline_state=pipeline_state,
                     image_ref=image_ref, blocked_tools=blocked_tools,
+                    word_report_mode=word_report_mode or "trial", word_template=word_template,
                 )
         except Exception as e:
             tdt = time.monotonic() - t1
@@ -1853,7 +2563,20 @@ async def run_turn(
                 "ok": True, "duration_s": round(tdt, 2),
                 "msg": f"{action} finished in {tdt:.1f}s",
             })
+        if auto_input_note and isinstance(tool_result, dict):
+            tool_result.setdefault("summary", {})
+            if isinstance(tool_result["summary"], dict):
+                tool_result["summary"]["ran_on"] = auto_input_note
         yield AgentStep(kind="tool_result", payload={"action": action, "result": tool_result})
+        if action == "export_word_report" and tool_result.get("kind") == "word_report":
+            download_url = tool_result["summary"]["download_url"]
+            yield AgentStep(kind="final", payload={
+                "text": f"Word 报告已生成。\n\n[下载 Word 报告]({download_url})",
+            })
+            return
+        if isinstance(tool_result, dict) and tool_result.get("status") == "ok" \
+                and action not in ("list_tools", "describe_tool", "load_skill"):
+            completed.append({"label": (parsed.get("args") or {}).get("slug") or action, "result": tool_result})
 
         # 断路器:按 (action, slug) 统计"同一种失败"的次数 —— 第2次给 LLM
         # 警告别用同参数重试,第3次直接停。防止 agent 反复调坏工具空转把步数耗光
@@ -1870,24 +2593,28 @@ async def run_turn(
         if isinstance(tool_result, dict) and tool_result.get("status") == "ok" \
                 and action in ("run_tool", "visualize", "visualize_batch", "generate_viz"):
             _slug = (parsed.get("args") or {}).get("slug") or action
+            # run_tool keeps its parameters under args.params; the chart actions take
+            # them at the top level of args — hashing only args.params made ANY three
+            # charts look "identical" and tripped the breaker on a healthy analysis.
+            _args = parsed.get("args") or {}
             try:
-                _p = json.dumps((parsed.get("args") or {}).get("params") or {},
+                _p = json.dumps(_args.get("params") if action == "run_tool" else _args,
                                 sort_keys=True, default=str)
             except Exception:
                 _p = ""
             rkey = f"{action}:{_slug}:{_p}:{tool_result.get('result_rows')}"
             repeat_counts[rkey] = repeat_counts.get(rkey, 0) + 1
             if repeat_counts[rkey] >= 3:
-                yield AgentStep(kind="final", payload={
-                    "text": (
+                _fb = (
                         f"「{_slug}」已经用完全相同的参数跑了 {repeat_counts[rkey]} 次、"
                         f"每次都得到同样的 {tool_result.get('result_rows')} 行结果,"
                         "说明分析在原地打转,我先停下来避免空转。\n\n"
                         "常见原因是步骤顺序反了 —— 比如先分组汇总、再想在汇总表上按原始列筛选。"
                         "可以把顺序明确写进问题(先筛哪些行 → 再按什么分组 → 最后统计什么),或换个问法再试。"
-                    ),
-                    "error": True,
-                })
+                )
+                async for st in _wrap_up(llm, user_message, completed,
+                                         f"「{_slug}」重复得到相同结果，分析在原地打转", _fb):
+                    yield st
                 return
             if repeat_counts[rkey] >= 2:
                 nudge = (
@@ -1900,14 +2627,13 @@ async def run_turn(
             fkey = f"{action}:{(parsed.get('args') or {}).get('slug') or ''}"
             fail_counts[fkey] = fail_counts.get(fkey, 0) + 1
             if fail_counts[fkey] >= 3:
-                yield AgentStep(kind="final", payload={
-                    "text": (
+                _fb = (
                         f"「{_slug}」连续失败了 {fail_counts[fkey]} 次"
                         f"({str(tool_result.get('error', ''))[:120]}),我先停下来避免空转。"
                         "可能这个工具不适合当前数据,或参数对不上 —— 换个问法,或告诉我更具体的目标再试。"
-                    ),
-                    "error": True,
-                })
+                )
+                async for st in _wrap_up(llm, user_message, completed, f"「{_slug}」连续失败", _fb):
+                    yield st
                 return
             if fail_counts[fkey] >= 2:
                 nudge = (
@@ -1926,10 +2652,9 @@ async def run_turn(
         })
 
     # 循环跑满 max_steps 仍没拿到 answer → 兜底收尾(通常是某工具反复失败)。
-    yield AgentStep(kind="final", payload={
-        "text": (
-            "我执行了多步但还没给出最终结论(达到步数上限)。这通常说明某个工具反复"
-            "失败——右侧工作台的步骤详情能看到卡在哪。可以换个问法,或确认所需数据/工具已就绪后重试。"
-        ),
-        "error": True,
-    })
+    async for st in _wrap_up(
+        llm, user_message, completed, "达到步数上限",
+        "我执行了多步但还没给出最终结论(达到步数上限)。这通常说明某个工具反复"
+        "失败——右侧工作台的步骤详情能看到卡在哪。可以换个问法,或确认所需数据/工具已就绪后重试。",
+    ):
+        yield st

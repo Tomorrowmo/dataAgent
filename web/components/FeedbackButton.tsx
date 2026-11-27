@@ -5,7 +5,9 @@ import { api, type FeedbackKind } from '@/lib/api';
 import { useLangStore } from '@/lib/i18n';
 
 type Pos = { right: number; bottom: number };
-const DEFAULT_POS: Pos = { right: 16, bottom: 16 };
+// Default spot sits ABOVE the chat composer: at bottom 16 it covered the 发送 button
+// whenever the composer spans the full width (home screen, workbench closed).
+const DEFAULT_POS: Pos = { right: 16, bottom: 168 };
 const EDGE = 8;              // keep at least this far from the viewport edge
 const DRAG_THRESHOLD = 4;    // px of movement before a press counts as a drag (not a click)
 const POS_KEY = 'rlab.feedbackPos';

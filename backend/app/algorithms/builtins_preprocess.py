@@ -199,6 +199,125 @@ register_builtin(
 )
 
 
+# ---------------------------------------------------------------- channel check
+_TIME_NAMES = {"t", "time", "time_s", "times", "timestamp", "sec", "seconds", "index", "idx", "sample", "frame"}
+
+
+def _is_axis_column(name: str, s: pd.Series) -> bool:
+    """Time / index columns are the x-axis, not channels."""
+    if name.strip().lower() in _TIME_NAMES or name.strip().lower().startswith(("time", "t_")):
+        return True
+    v = s.dropna().to_numpy(dtype=float)
+    return len(v) > 2 and bool(np.all(np.diff(v) > 0)) and np.allclose(np.diff(v), np.diff(v).mean(), rtol=1e-3)
+
+
+def _channel_check(
+    df: pd.DataFrame,
+    *,
+    columns: Optional[List[str]] = None,
+    threshold: float = 5.0,
+) -> pd.DataFrame:
+    """One row per channel: noise, drift, spikes, flat-line and missing data, then
+    compare channels with each other — a channel whose noise or drift stands far
+    out from the typical channel is flagged. Per-point outlier tests miss exactly
+    these faults (a noisy or drifting channel has no single "outlier" sample)."""
+    cols = [c for c in _numeric_cols(df, columns) if columns or not _is_axis_column(c, df[c])]
+    if not cols:
+        raise ValueError("no numeric channel columns to check")
+    rows = []
+    for c in cols:
+        s = df[c].astype(float)
+        v = s.dropna().to_numpy()
+        n = len(v)
+        if n < 3:
+            rows.append({"channel": c, "points": n, "missing": int(s.isna().sum())})
+            continue
+        noise = float(np.std(np.diff(v)) / np.sqrt(2))          # sample-to-sample (high-frequency) noise
+        x = np.arange(n, dtype=float)
+        slope = float(np.polyfit(x, v, 1)[0])
+        drift = slope * (n - 1)                                 # linear change over the record
+        med = np.median(v)
+        resid = v - pd.Series(v).rolling(7, center=True, min_periods=1).median().to_numpy()
+        mad = np.median(np.abs(resid - np.median(resid))) or 1e-12
+        span = float(np.percentile(v, 95) - np.percentile(v, 5)) or 1e-12
+        # a spike stands out from its neighbours AND is large next to the channel's own range
+        spikes = int(np.sum((np.abs(resid) > 8 * 1.4826 * mad) & (np.abs(resid) > 0.25 * span)))
+        rows.append({"channel": c, "points": n, "missing": int(s.isna().sum()), "mean": float(np.mean(v)),
+                     "std": float(np.std(v)), "noise": noise, "drift": drift, "spikes": spikes,
+                     "flat": bool(np.ptp(v) == 0), "_med": med})
+    out = pd.DataFrame(rows)
+
+    def robust_z(vals: pd.Series, floor: float) -> pd.Series:
+        m = vals.median()
+        scale = max(1.4826 * (vals - m).abs().median(), floor, 1e-12)
+        return (vals - m) / scale
+
+    # Compare channels on a scale-free footing (each channel's own 5–95 % range),
+    # so channels in different units can sit in one table. Cross-channel flags
+    # need at least 4 channels — with fewer there is no "typical channel".
+    span = []
+    for c in out["channel"]:
+        v = df[c].astype(float).dropna().to_numpy()
+        span.append(float(np.percentile(v, 95) - np.percentile(v, 5)) if len(v) else 0.0)
+    span_s = pd.Series(span).replace(0, np.nan)
+    out["noise_rel"] = (out["noise"] / span_s).fillna(0.0)
+    out["drift_rel"] = (out["drift"] / span_s).fillna(0.0)
+    if len(out) >= 4:
+        typical = float(out["noise_rel"].median())
+        # Floors keep near-identical channels from being flagged over tiny
+        # differences: noise must differ by a sizeable fraction of the typical
+        # noise, drift by several noise levels.
+        out["noise_z"] = robust_z(out["noise_rel"], 0.25 * typical).round(2)
+        out["drift_z"] = robust_z(out["drift_rel"], 3.0 * typical).round(2)
+    else:
+        out["noise_z"] = 0.0
+        out["drift_z"] = 0.0
+    out = out.drop(columns=["noise_rel", "drift_rel"])
+    reasons = []
+    for _, r in out.iterrows():
+        why = []
+        if r.get("flat"):
+            why.append("恒定值（可能掉线）")
+        if r.get("missing", 0) > 0.05 * max(len(df), 1):
+            why.append(f"缺失 {int(r['missing'])} 点")
+        if r.get("noise_z", 0) > threshold:
+            why.append("噪声明显偏大")
+        if abs(r.get("drift_z", 0)) > threshold:
+            why.append("存在漂移")
+        if r.get("spikes", 0) > max(2, 0.01 * r.get("points", 0)):
+            why.append(f"尖峰 {int(r['spikes'])} 个")
+        reasons.append("、".join(why))
+    out["status"] = ["异常" if w else "正常" for w in reasons]
+    out["reason"] = reasons
+    out = out.drop(columns=["_med"], errors="ignore")
+    for c in ("mean", "std", "noise", "drift"):
+        if c in out:
+            out[c] = out[c].astype(float).round(6)
+    return out
+
+
+register_builtin(
+    AlgorithmSpec(
+        slug="channel_check",
+        name="Channel check",
+        category="preprocess",
+        description=(
+            "Use to check multi-channel / multi-sensor recordings (测点、通道、传感器) and list the bad channels — "
+            "per channel computes noise, drift, spikes, flat-line and missing data, then compares channels with each "
+            "other and flags the ones that stand out (噪声大 / 漂移 / 尖峰 / 掉线). Time/index columns are skipped. "
+            "Prefer this over outlier_detect when the question is about which channel/sensor is abnormal."
+        ),
+        params_schema={
+            "columns": {"type": "array", "items": "string", "required": False},
+            "threshold": {"type": "number", "default": 5.0, "minimum": 1.0},
+        },
+        returns="dataframe",
+        tags=["preprocess", "quality", "channel", "sensor"],
+    ),
+    _channel_check,
+)
+
+
 # ---------------------------------------------------------------- prep
 def _prep(df: pd.DataFrame, *, drop_na: bool = True, drop_dup: bool = True) -> pd.DataFrame:
     out = df.copy()

@@ -62,6 +62,15 @@ class Settings(BaseSettings):
     # Extra completion tokens granted for reasoning while thinking is on, so a
     # call site's max_tokens keeps meaning "length of the answer".
     llm_thinking_headroom: int = 6000
+    # The model's context window (input + output tokens). Conversation history is
+    # trimmed to fit before each call, so a long conversation keeps working instead
+    # of failing every turn. Conservative default — most current models take
+    # 128k; set it to the real window of the model in use (e.g. 8192 for a small
+    # local model). An overflow error from the provider also shrinks the budget.
+    llm_context_tokens: int = 64000
+    # Answer budget of one agent step (one LLM call in the tool loop). A reply cut
+    # off at this limit is continued from where it stopped.
+    llm_step_max_tokens: int = 2000
 
     sandbox_cpu_seconds: int = 10
     sandbox_memory_mb: int = 512

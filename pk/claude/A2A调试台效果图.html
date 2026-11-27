@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A2A 调试台效果图</title>
+<style>
+:root{--ink-900:#16191d;--ink-800:#262a30;--ink-700:#363b42;--ink-600:#525861;--ink-500:#69707a;--ink-400:#a0a6ae;--ink-300:#c6cbd1;--ink-200:#dfe2e6;--ink-150:#eceef1;--ink-100:#f3f4f6;--ink-50:#f8f9fa;
+  --brand:#2b4c6f;--brand-50:#eef2f6;--brand-400:#5f7e9d;--ok:#22603b;--warn:#7a5300;--warn-50:#fbf6e8;--err:#8f2a23;--hint:#5b7089;
+  --sans:"IBM Plex Sans","PingFang SC","Microsoft YaHei",system-ui,sans-serif;--mono:"IBM Plex Mono",Consolas,monospace}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{font-family:var(--sans);background:var(--ink-100);color:var(--ink-900);font-size:14px;display:flex;flex-direction:column}
+::-webkit-scrollbar{width:6px;height:6px}::-webkit-scrollbar-thumb{background:var(--ink-200);border-radius:3px}::-webkit-scrollbar-track{background:transparent}
+.note{background:var(--ink-900);color:#e9ecef;font-size:12px;padding:6px 16px;display:flex;gap:14px;align-items:center}
+.note b{color:#fff}
+.note button{background:transparent;border:1px solid #525861;color:#e9ecef;border-radius:3px;font:12px var(--sans);padding:1px 8px;cursor:pointer}
+.note button.on{background:#e9ecef;color:var(--ink-900)}
+/* top bar */
+.top{background:#fff;border-bottom:1px solid var(--ink-200);padding:10px 18px;display:flex;align-items:center;gap:14px;flex:none}
+.top h1{font-size:15px;font-weight:600;display:flex;align-items:center;gap:8px;white-space:nowrap}
+.top h1 small{font:11px var(--sans);color:var(--ink-500);font-weight:400}
+.conn{display:flex;gap:8px;align-items:center;flex:1;min-width:0}
+.fld{display:flex;align-items:center;height:30px;border:1px solid var(--ink-300);border-radius:4px;background:#fff;min-width:0}
+.fld span{font-size:11px;color:var(--ink-500);padding:0 8px;border-right:1px solid var(--ink-150);height:100%;display:flex;align-items:center;white-space:nowrap}
+.fld input{border:0;outline:0;font:12.5px var(--mono);padding:0 8px;min-width:0;flex:1;background:transparent;color:var(--ink-800)}
+.btn{height:30px;padding:0 12px;border-radius:4px;border:0;font:13px var(--sans);cursor:pointer;background:var(--brand);color:#fff;white-space:nowrap}
+.btn.s{background:#fff;color:var(--ink-800);box-shadow:0 0 0 1px var(--ink-300)}
+.btn.q{background:transparent;color:var(--ink-600)}.btn.q:hover{background:var(--ink-100)}
+.btn.d{background:transparent;color:var(--err)}
+.btn.sm{height:26px;padding:0 9px;font-size:12px}
+/* agent strip */
+.agent{background:#fff;border-bottom:1px solid var(--ink-200);padding:8px 18px;display:flex;align-items:center;gap:12px;font-size:13px;flex:none}
+.agent .dot{width:7px;height:7px;border-radius:50%;background:var(--ok)}
+.agent b{font-weight:500}
+.chip{font:11.5px var(--mono);color:var(--ink-600);box-shadow:0 0 0 1px var(--ink-200);border-radius:3px;padding:0 6px}
+.agent .sk{color:var(--brand);cursor:pointer;font-size:12px}
+.skills{display:none;background:#fff;border-bottom:1px solid var(--ink-200);padding:4px 18px 10px 37px;font-size:12px;color:var(--ink-600);line-height:1.9}
+.skills b{color:var(--ink-800);font-weight:500}
+/* main */
+.main{flex:1;display:flex;min-height:0}
+.chat{flex:1;display:flex;flex-direction:column;min-width:0}
+.scroll{flex:1;overflow:auto;padding:18px 0}
+.col{max-width:780px;margin:0 auto;padding:0 22px}
+.user{display:flex;justify-content:flex-end;margin-top:14px}
+.user .b{background:var(--brand);color:#fff;border-radius:10px 10px 2px 10px;padding:8px 12px;max-width:80%;line-height:1.6}
+.user .att{display:flex;justify-content:flex-end;margin-top:4px;font:11.5px var(--mono);color:var(--ink-500)}
+.turn{margin-top:10px;background:#fff;border-radius:8px;box-shadow:0 0 0 1px var(--ink-200)}
+.th{display:flex;align-items:center;gap:10px;padding:8px 14px;border-bottom:1px solid var(--ink-150);font-size:12px;color:var(--ink-500)}
+.th .id{font-family:var(--mono)}
+.state{display:inline-flex;align-items:center;gap:5px;font-size:12px}
+.state::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.state.ok{color:var(--ok)}.state.run{color:var(--brand)}.state.run::before{animation:p 1.2s infinite}.state.warn{color:var(--warn)}.state.err{color:var(--err)}
+@keyframes p{50%{opacity:.25}}
+.th .sp{flex:1}
+.tb{padding:10px 14px 12px}
+.prog{border-left:2px solid var(--ink-150);padding-left:10px;font-size:12px;color:var(--ink-500);line-height:1.85}
+.prog .t{font-family:var(--mono);color:var(--ink-400);margin-right:6px}
+.prog.fold{cursor:pointer}
+.ans{margin-top:10px;font-size:14px;line-height:1.75;color:var(--ink-700)}
+.ans table{border-collapse:collapse;margin:6px 0;font-size:13px}
+.ans td,.ans th{border:1px solid var(--ink-200);padding:3px 8px}
+.ans th{background:var(--ink-50);font-weight:500}
+.sec{margin-top:12px;padding-top:10px;border-top:1px solid var(--ink-150)}
+.sec .h{font-size:12px;color:var(--ink-500);margin-bottom:6px;display:flex;align-items:center;gap:8px}
+.chart{height:120px;border-radius:5px;background:var(--ink-50);position:relative}
+.chart svg{position:absolute;inset:0;width:100%;height:100%}
+.files{display:flex;flex-direction:column}
+.file{display:flex;align-items:center;gap:10px;padding:5px 0;font-size:13px;border-top:1px solid var(--ink-100)}
+.file:first-child{border-top:0}
+.file .n{font-family:var(--mono);font-size:12.5px;color:var(--ink-800);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.file a{color:var(--brand);font-size:12px;text-decoration:none}
+.meta{font-size:11.5px;color:var(--ink-400);margin-top:8px}
+/* composer */
+.comp{flex:none;background:var(--ink-100);padding:10px 0 14px}
+.box{background:#fff;border-radius:8px;box-shadow:0 0 0 1px var(--ink-300);padding:8px 10px}
+.box textarea{width:100%;border:0;outline:0;resize:none;font:14px var(--sans);height:44px;color:var(--ink-800)}
+.brow{display:flex;align-items:center;gap:8px}
+.brow .sp{flex:1}
+.fchip{font:11.5px var(--mono);color:var(--ink-600);background:var(--ink-100);border-radius:3px;padding:2px 6px}
+.opts{display:flex;gap:16px;align-items:center;font-size:12px;color:var(--ink-600);margin-top:8px;flex-wrap:wrap}
+.seg{display:inline-flex;box-shadow:0 0 0 1px var(--ink-300);border-radius:4px;overflow:hidden}
+.seg i{font-style:normal;padding:2px 8px;cursor:pointer;background:#fff}
+.seg i.on{background:var(--brand);color:#fff}
+.ctx{font-size:12px;color:var(--ink-500);display:flex;gap:6px;align-items:center}
+.ctx code{font-family:var(--mono);color:var(--ink-700)}
+.optbtn{font-size:12px;color:var(--ink-500);cursor:pointer;user-select:none}
+/* raw panel */
+.drag{width:5px;cursor:col-resize;background:transparent;border-left:1px solid var(--ink-200)}
+.drag:hover{background:var(--brand-50)}
+.raw{width:400px;background:#fff;display:flex;flex-direction:column;min-width:0;flex:none}
+.rh{padding:10px 14px;border-bottom:1px solid var(--ink-150);display:flex;align-items:center;gap:10px}
+.rh b{font-size:13px;font-weight:500}
+.rh .sp{flex:1}
+.flt{display:flex;gap:2px;font-size:12px}
+.flt i{font-style:normal;padding:1px 7px;border-radius:3px;cursor:pointer;color:var(--ink-600)}
+.flt i.on{background:var(--ink-100);color:var(--ink-900)}
+.rl{flex:1;overflow:auto}
+.re{border-bottom:1px solid var(--ink-100);padding:7px 14px;cursor:pointer}
+.re:hover{background:var(--ink-50)}
+.re .l{display:flex;gap:8px;align-items:center;font:12px var(--mono)}
+.re .dir{width:14px;color:var(--ink-400)}
+.re .k{color:var(--ink-800)}
+.re .k.req{color:var(--brand)}
+.re .s{color:var(--ink-500);font-family:var(--sans);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.re .tm{color:var(--ink-400)}
+.re pre{display:none;margin-top:6px;background:var(--ink-50);border-radius:4px;padding:8px;font:11.5px/1.55 var(--mono);color:var(--ink-700);white-space:pre-wrap;word-break:break-all;max-height:260px;overflow:auto}
+.re.open pre{display:block}
+.collapsed .raw,.collapsed .drag{display:none}
+/* review */
+.review{position:fixed;right:14px;bottom:14px;width:360px;background:#fff;border-radius:8px;box-shadow:0 6px 24px rgba(0,0,0,.12),0 0 0 1px var(--ink-200);padding:14px 16px;font-size:12.5px;line-height:1.75;color:var(--ink-700);display:none;max-height:70vh;overflow:auto}
+.review h3{font-size:13px;margin-bottom:4px}
+.review ol{margin-left:18px}
+.prio{font:600 10.5px var(--mono);color:#fff;background:var(--ink-700);border-radius:3px;padding:0 4px;margin-right:4px}
+.prio.p0{background:var(--err)}.prio.p1{background:var(--warn)}
+</style>
+</head>
+<body>
+<div class="note"><b>效果图说明</b>独立页面 /a2a-console，从「设置 → A2A 对外访问」打开。扮演"其他智能体"，用钥匙按真实 A2A 协议调用本智能体。
+  <button id="tgRaw" class="on">协议面板</button><button id="tgRev">自审清单</button></div>
+
+<div class="top">
+  <h1>A2A 调试台 <small>模拟外部智能体调用</small></h1>
+  <div class="conn">
+    <div class="fld" style="flex:1.4"><span>名片地址</span><input value="http://127.0.0.1:3000/.well-known/agent-card.json"></div>
+    <div class="fld" style="flex:1"><span>钥匙</span><input type="password" value="a2a_jxaaDo9fK2mQ7rTqY1vXbN4sLpC8e"></div>
+    <button class="btn s">重新连接</button>
+  </div>
+</div>
+<div class="agent">
+  <span class="dot"></span><b>RLab Cortex 数据分析智能体</b><span style="color:var(--ink-500)">v1.0.1</span>
+  <span class="chip">A2A 1.0</span><span class="chip">A2A 0.3</span><span class="chip">流式</span>
+  <span class="sk" id="sk">4 项技能 ▸</span>
+  <span style="flex:1"></span><span style="font-size:12px;color:var(--ink-500)">钥匙绑定账号：A2A 联调 · 会话在该账号下可查看</span>
+</div>
+<div class="skills" id="skills">
+  <b>表格数据分析</b> — 统计、拟合、滤波、对比和画图 · <b>风洞试验分析</b> — 升力线斜率、失速攻角、最大升阻比 · <b>数据质量检查</b> · <b>分析报告</b>
+</div>
+
+<div class="main" id="main">
+  <div class="chat">
+    <div class="scroll"><div class="col">
+      <div class="user"><div class="b">取 α ≤ 10° 为线性段，求升力线斜率、失速攻角和最大升阻比</div></div>
+      <div class="user att" style="margin-top:4px">📎 wind_alpha_sweep.csv · 0.6 KB</div>
+
+      <div class="turn">
+        <div class="th"><span class="state ok">已完成</span><span>任务 <span class="id">00fd359a…</span></span><span>用时 29.7s</span><span class="sp"></span><button class="btn q sm">查询任务</button></div>
+        <div class="tb">
+          <div class="prog fold" id="pg1" title="点击展开全部进度">
+            <div><span class="t">0.1s</span>正在导入数据文件：wind_alpha_sweep.csv</div>
+            <div><span class="t">12.1s</span>正在执行：表达式计算（derived_column）</div>
+            <div style="color:var(--ink-400)">… 另外 6 条进度 ▸</div>
+          </div>
+          <div class="ans">
+            <table><tr><th>指标</th><th>结果</th></tr><tr><td>升力线斜率</td><td><b>0.09497 /deg</b>（R² = 0.99982）</td></tr><tr><td>失速攻角</td><td><b>14°</b>，CLmax = 1.38</td></tr><tr><td>最大升阻比</td><td><b>18.60</b>，α = 5°</td></tr></table>
+            线性段拟合质量很高；失速是突降型，峰值后两度内升力下降 0.26……
+          </div>
+          <div class="sec"><div class="h">结果表 · 5 个 · 每一步一张</div>
+            <div class="files">
+              <div class="file"><span class="n">01_表达式计算.csv</span><a href="#">下载</a></div>
+              <div class="file"><span class="n">02_按条件筛选行.csv</span><a href="#">下载</a></div>
+              <div class="file"><span class="n">03_峰值检测.csv</span><a href="#">下载</a></div>
+              <div class="file" style="color:var(--ink-400);font-size:12px">… 另外 2 个 ▸</div>
+            </div>
+          </div>
+          <div class="meta">建议的下一步：画 CL、CD、L/D 随攻角的曲线 · 改用 α ≤ 8° 重算升力线斜率</div>
+        </div>
+      </div>
+
+      <div class="user"><div class="b">把升力曲线画出来，标出失速点</div></div>
+      <div class="turn">
+        <div class="th"><span class="state run">执行中</span><span>任务 <span class="id">40b7c1f3…</span></span><span>12.4s</span><span class="sp"></span><button class="btn d sm">取消任务</button></div>
+        <div class="tb">
+          <div class="prog">
+            <div><span class="t">2.2s</span>正在执行：极值标注（mark_peaks）</div>
+            <div><span class="t">5.2s</span>正在执行：生成图表</div>
+          </div>
+          <div class="sec"><div class="h">图表 · 1 张</div>
+            <div class="chart"><svg viewBox="0 0 600 120" preserveAspectRatio="none"><polyline fill="none" stroke="#2e5f8a" stroke-width="2" points="0,110 40,100 80,90 120,80 160,70 200,60 240,50 280,40 320,30 360,22 400,18 440,30 480,52 520,60 560,64 600,66"/><circle cx="400" cy="18" r="5" fill="#b5474e"/></svg></div>
+          </div>
+          <div class="ans" style="color:var(--ink-500)">升力曲线已画出：线性段一直延续到约 10°，CL 在 α = 14° 达到峰值 1.38▍</div>
+        </div>
+      </div>
+    </div></div>
+
+    <div class="comp"><div class="col">
+      <div class="box">
+        <textarea placeholder="用自然语言提问，可附带数据文件"></textarea>
+        <div class="brow">
+          <button class="btn q sm">📎 附加文件</button>
+          <span class="ctx">上下文 <code>3708f4c1…</code> · 追问会接上前面的结果 <button class="btn q sm">新开上下文</button></span>
+          <span class="sp"></span>
+          <span class="optbtn" id="ob">选项 ▸</span>
+          <button class="btn">发送</button>
+        </div>
+        <div class="opts" id="opts" style="display:none">
+          <span>协议 <span class="seg"><i class="on">1.0</i><i>0.3</i></span></span>
+          <span>调用方式 <span class="seg"><i class="on">流式</i><i>阻塞</i></span></span>
+          <span>结果表 <span class="seg"><i class="on">每一步</i><i>只要最终</i><i>不要</i></span></span>
+          <span>结果表形式 <span class="seg"><i class="on">文件</i><i>链接</i></span></span>
+          <span style="color:var(--hint)">"链接"即不声明接收 CSV，模拟 Google ADK 这类调用方</span>
+        </div>
+      </div>
+    </div></div>
+  </div>
+
+  <div class="drag" title="拖动调整宽度"></div>
+  <div class="raw">
+    <div class="rh"><b>协议消息</b><span style="font-size:12px;color:var(--ink-500)">38 条</span><span class="sp"></span>
+      <span class="flt"><i class="on">全部</i><i>请求</i><i>事件</i></span><button class="btn q sm">清空</button></div>
+    <div class="rl">
+      <div class="re"><div class="l"><span class="dir">→</span><span class="k req">GET 名片</span><span class="s">agent-card.json</span><span class="tm">11:04:01</span></div>
+        <pre>{ "name": "RLab Cortex 数据分析智能体", "version": "1.0.1", "supportedInterfaces": [ … ] }</pre></div>
+      <div class="re open"><div class="l"><span class="dir">→</span><span class="k req">SendStreamingMessage</span><span class="s">取 α ≤ 10° 为线性段… + 1 个文件</span><span class="tm">11:04:12</span></div>
+<pre>{
+  "jsonrpc": "2.0", "id": 1, "method": "SendStreamingMessage",
+  "params": { "message": { "role": "ROLE_USER",
+    "parts": [ { "text": "取 α ≤ 10° 为线性段…" },
+               { "raw": "(base64 · 0.6 KB)", "filename": "wind_alpha_sweep.csv", "mediaType": "text/csv" } ] },
+    "configuration": { "acceptedOutputModes": ["text/markdown","application/json","text/csv"] } }
+}</pre></div>
+      <div class="re"><div class="l"><span class="dir">←</span><span class="k">task</span><span class="s">00fd359a · SUBMITTED</span><span class="tm">+0.0s</span></div><pre>{ "task": { "id": "00fd359a-…", "contextId": "3708f4c1-…", "status": { "state": "TASK_STATE_SUBMITTED" } } }</pre></div>
+      <div class="re"><div class="l"><span class="dir">←</span><span class="k">statusUpdate</span><span class="s">WORKING · 正在导入数据文件</span><span class="tm">+0.1s</span></div><pre>{ "statusUpdate": { … } }</pre></div>
+      <div class="re"><div class="l"><span class="dir">←</span><span class="k">artifactUpdate</span><span class="s">answer · append · 42 字</span><span class="tm">+26.1s</span></div><pre>{ "artifactUpdate": { … } }</pre></div>
+      <div class="re"><div class="l"><span class="dir">←</span><span class="k">artifactUpdate</span><span class="s">tables · 5 个文件 · lastChunk</span><span class="tm">+29.6s</span></div><pre>{ "artifactUpdate": { … } }</pre></div>
+      <div class="re"><div class="l"><span class="dir">←</span><span class="k">statusUpdate</span><span class="s" style="color:var(--ok)">COMPLETED</span><span class="tm">+29.7s</span></div><pre>{ "statusUpdate": { "status": { "state": "TASK_STATE_COMPLETED" } } }</pre></div>
+      <div class="re"><div class="l"><span class="dir">→</span><span class="k req">SendStreamingMessage</span><span class="s">把升力曲线画出来… · contextId 3708f4c1</span><span class="tm">11:05:02</span></div><pre>{ … }</pre></div>
+      <div class="re"><div class="l"><span class="dir">←</span><span class="k">statusUpdate</span><span class="s">WORKING · 正在执行：生成图表</span><span class="tm">+5.2s</span></div><pre>{ … }</pre></div>
+    </div>
+  </div>
+</div>
+
+<div class="review" id="review">
+  <h3>自审（按优先级）</h3>
+  <ol>
+    <li><span class="prio p0">P0</span>完全走真实 A2A 协议（和外部智能体一样用钥匙调 /a2a），不调内部接口，否则测不出协议问题。</li>
+    <li><span class="prio p0">P0</span>钥匙只存在本页内存 / 本标签页，不写进 localStorage，不进日志；协议面板里 Authorization 打码。</li>
+    <li><span class="prio p0">P0</span>流式要真流式：开发环境下 Next 代理会攒包，和聊天页一样直连 8077。</li>
+    <li><span class="prio p1">P1</span>结果表下载要带钥匙（普通链接带不上），点击时用钥匙取文件再保存。</li>
+    <li><span class="prio p1">P1</span>协议面板里文件内容（base64）折叠成"0.6 KB"，不铺满屏幕；单条可复制。</li>
+    <li><span class="prio p1">P1</span>A2A 入口关着时，连接直接提示"入口未开启，去设置打开"，不报一串 404。</li>
+    <li><span class="prio">P2</span>只为调本智能体设计；填别的智能体的名片地址，对方不允许跨域访问时会连接失败，界面要说清原因。</li>
+    <li><span class="prio">P2</span>进度默认只显示最近 2 条，其余折叠；面板宽度可拖动，可整体收起。</li>
+  </ol>
+</div>
+
+<script>
+const $=s=>document.querySelector(s);
+$('#sk').onclick=()=>{const v=$('#skills');v.style.display=v.style.display==='block'?'none':'block';$('#sk').textContent=v.style.display==='block'?'4 项技能 ▾':'4 项技能 ▸';};
+$('#ob').onclick=()=>{const v=$('#opts');v.style.display=v.style.display==='none'?'flex':'none';$('#ob').textContent=v.style.display==='none'?'选项 ▸':'选项 ▾';};
+document.querySelectorAll('.re').forEach(e=>e.onclick=()=>e.classList.toggle('open'));
+document.querySelectorAll('.seg').forEach(g=>g.querySelectorAll('i').forEach(i=>i.onclick=()=>{g.querySelectorAll('i').forEach(x=>x.classList.remove('on'));i.classList.add('on');}));
+$('#tgRaw').onclick=()=>{$('#main').classList.toggle('collapsed');$('#tgRaw').classList.toggle('on');};
+$('#tgRev').onclick=()=>{const v=$('#review');v.style.display=v.style.display==='block'?'none':'block';$('#tgRev').classList.toggle('on');};
+// drag to resize the protocol panel
+const drag=$('.drag'),raw=$('.raw');let x0=0,w0=0;
+drag.onmousedown=e=>{x0=e.clientX;w0=raw.offsetWidth;document.onmousemove=m=>{raw.style.width=Math.max(280,Math.min(720,w0-(m.clientX-x0)))+'px';};document.onmouseup=()=>{document.onmousemove=null;};};
+</script>
+</body>
+</html>

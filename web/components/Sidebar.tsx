@@ -198,6 +198,10 @@ export default function Sidebar({
                       className={`flex-1 min-w-0 py-1.5 text-left text-[12.5px] truncate ${active ? 'text-ink-900 font-medium' : 'text-ink-700'}`}>
                       <span className="text-[11px] text-ink-400 mr-1.5 font-normal">{dayLabel(c.created_at, zh)}</span>{c.title}
                     </button>
+                    {c.source === 'a2a' && (
+                      <span title={zh ? '由其他智能体通过 A2A 发起' : 'Started by another agent via A2A'}
+                        className="shrink-0 mr-1 group-hover:hidden font-mono text-[10px] leading-4 px-1 rounded ring-1 ring-ink-200 text-ink-500">A2A</span>
+                    )}
                     <div className="shrink-0 hidden group-hover:flex items-center">
                       <button onClick={() => startRename(c)} title={zh ? '重命名' : 'Rename'} className="p-1 text-ink-400 hover:text-brand-600"><Pencil className="w-3.5 h-3.5" /></button>
                       <button onClick={() => del(c)} title={zh ? '删除会话' : 'Delete'} className="p-1 text-ink-400 hover:text-danger-700"><Trash2 className="w-3.5 h-3.5" /></button>

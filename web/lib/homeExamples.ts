@@ -53,7 +53,9 @@ const reCurve = (s: number, stall: number, mx: number) => ALPHA.map((a) => {
   if (a <= stall) return lo + (mx - lo) * (1 - ((stall - a) / 2) ** 2);
   return Math.max(mx - 0.09 * (a - stall) - 0.004 * (a - stall) ** 2, 0.62 * mx);
 });
-export const CL_RE = { re2: reCurve(0.089, 12, 1.24), re3: CL1, re5: reCurve(0.099, 16, 1.49) };
+// reCurve needs s·stall < mx (the linear part must stay below CLmax), else the
+// curve peaks at stall-2 instead of at `stall` and the card's numbers are wrong.
+export const CL_RE = { re2: reCurve(0.089, 12, 1.24), re3: CL1, re5: reCurve(0.096, 16, 1.58) };
 
 function windSweepCsv(cl: number[]) { return csv(['alpha_deg', 'CL', 'CD', 'Cm'], ALPHA.map((a, i) => [a, cl[i], cd(cl[i], a), cm(cl[i], a)])); }
 function windReCsv() { return csv(['alpha_deg', 'CL_Re2e5', 'CL_Re3e5', 'CL_Re5e5'], ALPHA.map((a, i) => [a, CL_RE.re2[i], CL_RE.re3[i], CL_RE.re5[i]])); }
@@ -100,7 +102,9 @@ function vibrationCsv() {
   const fs = 2048, n = 4096, rows: number[][] = [];
   for (let i = 0; i < n; i++) {
     const t = i / fs;
-    rows.push([t, 0.8 * Math.sin(2 * Math.PI * 98 * t) + 0.35 * Math.sin(2 * Math.PI * 196 * t + 0.4) + 0.15 * Math.sin(2 * Math.PI * 294 * t + 1.1)
+    // main peak 73 Hz (harmonics 146 / 219) — kept clear of the 50 Hz mains family; at 98 Hz
+    // the model read it as "2 × 49 Hz" and mixed the two families up.
+    rows.push([t, 0.8 * Math.sin(2 * Math.PI * 73 * t) + 0.35 * Math.sin(2 * Math.PI * 146 * t + 0.4) + 0.15 * Math.sin(2 * Math.PI * 219 * t + 1.1)
       + 0.5 * Math.sin(2 * Math.PI * 50 * t) + 0.2 * Math.sin(2 * Math.PI * 150 * t) + 0.12 * (jitter(i) - 0.5) * 2]);
   }
   return csv(['time_s', 'accel_g'], rows);
@@ -234,13 +238,13 @@ export const BUILTIN_RESULTS: Record<string, BuiltinResult> = {
       const [xs, ys] = curve((t) => lift(t) + 9 * Math.sin(2 * Math.PI * 13.7 * t) + 6 * Math.sin(2 * Math.PI * 29.3 * t + 1), 0, 10, 400);
       const [xs2, ys2] = curve(lift, 0, 10, 40);
       return svg(A.g + poly(A, xs, ys, MU, { w: 1 }) + poly(A, xs2, ys2, C1, { w: 2.4 }), leg([[MU, '原始'], [C1, '平滑后']])); },
-    kpis: [{ label: '原始噪声 RMS', value: '7.7', unit: 'N' }, { label: '窗口 / 阶数', value: '21 / 3' }, { label: 'CL 范围', value: '0.57–1.33' }],
+    kpis: [{ label: '原始噪声 RMS', value: '8.2', unit: 'N' }, { label: '窗口 / 阶数', value: '21 / 3' }, { label: 'CL 范围', value: '0.51–1.36', note: '平滑后' }],
     chain: ['savgol_filter w=21 p=3', 'derived_column CL=Fz/(612×0.12)'],
   },
   wind_re: {
     title: '雷诺数影响',
     chart: () => { const A = clAxes(); return svg(A.g + poly(A, ALPHA, CL_RE.re2, C3) + poly(A, ALPHA, CL_RE.re3, C1) + poly(A, ALPHA, CL_RE.re5, C2), leg([[C3, 'Re 2×10⁵'], [C1, 'Re 3×10⁵'], [C2, 'Re 5×10⁵']])); },
-    kpis: [{ label: 'CLmax', value: '1.24 / 1.38 / 1.49' }, { label: '失速攻角', value: '12 / 14 / 16', unit: '°' }],
+    kpis: [{ label: 'CLmax', value: '1.24 / 1.38 / 1.58' }, { label: '失速攻角', value: '12 / 14 / 16', unit: '°' }],
     chain: ['3 组 CL 列', '叠加绘图'],
   },
   wind_psd: {
@@ -258,7 +262,7 @@ export const BUILTIN_RESULTS: Record<string, BuiltinResult> = {
       const bars = v.map((y, i) => `<rect x="${A.X(i + 1) - 11}" y="${A.Y(y)}" width="22" height="${B - A.Y(y)}" fill="${y > 3 ? C4 : C1}" opacity="${y > 3 ? 1 : 0.75}" rx="1"/><text x="${A.X(i + 1)}" y="${B + 15}" text-anchor="middle" font-size="10" fill="#69707a" font-family="IBM Plex Mono,monospace">P${String(i + 1).padStart(2, '0')}</text>`).join('');
       return svg(A.g + `<path d="M${L} ${A.Y(3)}H${R}" stroke="${C4}" stroke-dasharray="4 3" opacity=".6"/>` + bars); },
     kpis: [{ label: '异常测点', value: 'P05, P10' }, { label: '原因', value: '噪声大 / 漂移' }],
-    chain: ['12 个测点', 'outlier_detect', '通道间对比'],
+    chain: ['12 个测点', 'channel_check 噪声 / 漂移 / 尖峰', '通道间对比'],
   },
   bat_fade: {
     title: '循环容量衰减',
@@ -280,16 +284,16 @@ export const BUILTIN_RESULTS: Record<string, BuiltinResult> = {
     title: '振动频谱',
     chart: () => { const A = axes([0, 400], [-70, 0], [0, 100, 200, 300, 400], [-60, -40, -20, 0], 'f (Hz)', 'dB');
       const pk = (f: number, c: number, h: number) => h * Math.exp(-(((f - c) / 2.5) ** 2));
-      const [xs, ys] = curve((f) => -58 + noise(f) + pk(f, 98, 50) + pk(f, 196, 42) + pk(f, 294, 34) + pk(f, 50, 44) + pk(f, 150, 36), 0, 400, 800);
-      return svg(A.g + poly(A, xs, ys, C1, { w: 1.4 }) + vmark(A, 98, C4, '主峰 98 Hz')); },
-    kpis: [{ label: '主峰', value: '98', unit: 'Hz' }, { label: '谐波', value: '196 / 294', unit: 'Hz' }, { label: '工频干扰', value: '50 / 150', unit: 'Hz' }],
+      const [xs, ys] = curve((f) => -58 + noise(f) + pk(f, 73, 50) + pk(f, 146, 42) + pk(f, 219, 34) + pk(f, 50, 44) + pk(f, 150, 36), 0, 400, 800);
+      return svg(A.g + poly(A, xs, ys, C1, { w: 1.4 }) + vmark(A, 73, C4, '主峰 73 Hz')); },
+    kpis: [{ label: '主峰', value: '73', unit: 'Hz' }, { label: '谐波', value: '146 / 219', unit: 'Hz' }, { label: '工频干扰', value: '50 / 150', unit: 'Hz' }],
     chain: ['fft_frequency_analysis fs=2048 Hz', 'find_peaks'],
   },
   vib_notch: {
     title: '工频滤波',
     chart: () => { const A = axes([0, 200], [-70, 0], [0, 50, 100, 150, 200], [-60, -40, -20, 0], 'f (Hz)', 'dB');
       const pk = (f: number, c: number, h: number, w = 2.5) => h * Math.exp(-(((f - c) / w) ** 2));
-      const base = (f: number) => -58 + noise(f) + pk(f, 98, 50) + pk(f, 196, 42);
+      const base = (f: number) => -58 + noise(f) + pk(f, 73, 50) + pk(f, 146, 42);
       const [xs, ys] = curve((f) => base(f) + pk(f, 50, 44, 1.5) + pk(f, 150, 36, 1.5), 0, 200, 400);
       const [xs2, ys2] = curve(base, 0, 200, 400);
       return svg(A.g + poly(A, xs, ys, MU, { w: 1 }) + poly(A, xs2, ys2, C1, { w: 1.6 }), leg([[MU, '滤波前'], [C1, '滤波后']])); },
@@ -298,8 +302,8 @@ export const BUILTIN_RESULTS: Record<string, BuiltinResult> = {
   },
   doe_rank: {
     title: '设计参数敏感性',
-    chart: () => { const names = ['aoa', 'thickness', 'camber', 'sweep'], v = [0.71, 0.24, 0.03, 0.02];
-      return svg(names.map((n, i) => `<text x="${L + 40}" y="${T + 30 + i * 44}" text-anchor="end" font-size="12" fill="#363b42" font-family="IBM Plex Mono,monospace">${n}</text><rect x="${L + 50}" y="${T + 16 + i * 44}" width="${(v[i] / 0.71) * 360}" height="20" rx="2" fill="${C1}" opacity="${1 - i * 0.18}"/><text x="${L + 58 + (v[i] / 0.71) * 360}" y="${T + 31 + i * 44}" font-size="11" fill="#525861" font-family="IBM Plex Mono,monospace">${v[i].toFixed(2)}</text>`).join('')); },
+    chart: () => { const names = ['aoa', 'thickness', 'camber', 'sweep'], v = [0.88, 0.30, 0.15, 0.01];   // sensitivity(correlation) on the server-seeded 示例·参数优化DOE (seed_content._doe)
+      return svg(names.map((n, i) => `<text x="${L + 40}" y="${T + 30 + i * 44}" text-anchor="end" font-size="12" fill="#363b42" font-family="IBM Plex Mono,monospace">${n}</text><rect x="${L + 50}" y="${T + 16 + i * 44}" width="${(v[i] / 0.88) * 360}" height="20" rx="2" fill="${C1}" opacity="${1 - i * 0.18}"/><text x="${L + 58 + (v[i] / 0.88) * 360}" y="${T + 31 + i * 44}" font-size="11" fill="#525861" font-family="IBM Plex Mono,monospace">${v[i].toFixed(2)}</text>`).join('')); },
     kpis: [{ label: '影响最大', value: 'aoa', note: '攻角' }, { label: '其次', value: 'thickness', note: '厚度' }, { label: '几乎无影响', value: 'sweep' }],
     chain: ['sensitivity 输出 drag'],
   },

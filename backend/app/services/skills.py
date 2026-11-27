@@ -397,6 +397,10 @@ async def ensure_defaults(session: AsyncSession, owner_id: int) -> None:
         fm, body = _split_frontmatter(_read_text(pkg / "SKILL.md"))
         slug = slugify(str(fm.get("name") or pkg.name))
         row = have.get(slug)
+        references = [
+            {"path": path.relative_to(pkg).as_posix(), "chars": len(_read_text(path))}
+            for path in sorted((pkg / "references").glob("*.md"))
+        ]
         if row is None:
             card_file = pkg / "card.json"
             card = normalize_card(json.loads(_read_text(card_file))) if card_file.exists() else fallback_card(
@@ -404,11 +408,12 @@ async def ensure_defaults(session: AsyncSession, owner_id: int) -> None:
             session.add(Skill(
                 owner_id=owner_id, slug=slug, name=card.get("name") or str(fm.get("name") or slug),
                 description=str(fm.get("description") or ""), instructions=body.strip(), config=card,
-                references=[], scripts=[], files_dir=str(pkg), source_filename="平台默认",
+                references=references, scripts=[], files_dir=str(pkg), source_filename="平台默认",
                 status="active", is_default=True,
             ))
             changed = True
-        elif row.instructions != body.strip():
+        elif row.instructions != body.strip() or row.references != references:
+            row.references = references
             row.instructions = body.strip()
             row.description = str(fm.get("description") or row.description)
             changed = True

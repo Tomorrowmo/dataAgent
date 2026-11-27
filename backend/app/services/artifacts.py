@@ -28,7 +28,8 @@ async def adopt(session: AsyncSession, owner_id: int, result: Dict[str, Any], *,
     src = Path(rp)
     if not src.exists():
         return result
-    dest = storage.new_file(storage.user_dir(owner_id, "tmp"), stem=kind)
+    suffix = ".docx" if kind == "word_report" else ".parquet"
+    dest = storage.new_file(storage.user_dir(owner_id, "tmp"), stem=kind, suffix=suffix)
     try:
         shutil.move(str(src), str(dest))
     except OSError:

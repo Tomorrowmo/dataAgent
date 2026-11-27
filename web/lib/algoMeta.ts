@@ -12,7 +12,7 @@ export const SOURCE_ZH: Record<string, string> = { builtin: '内置', ai: 'AI �
 export const RETURNS_ZH: Record<string, string> = { dataframe: '数据表', series: '序列', dict: '字典', scalar: '标量', artifact: '产物' };
 
 export const ALGO_ZH: Record<string, { name: string; desc: string; example?: string }> = {
-  butterworth_filter: { name: '巴特沃斯滤波', desc: '零相位低通/高通滤波 —— 适合已知采样率的传感器数据。', example: '滤掉电压的高频噪声' },
+  butterworth_filter: { name: '巴特沃斯滤波', desc: '零相位低通/高通/带阻/带通滤波 —— 适合已知采样率的传感器数据；带阻可一次滤掉 50 Hz 工频及其谐波。', example: '滤掉电压的高频噪声' },
   gaussian_filter: { name: '高斯滤波', desc: '一维高斯平滑(由 σ 控制),保留慢变特征、抑制快变噪声。', example: '把信号平滑一点' },
   median_filter: { name: '中值滤波', desc: '滑动中值滤波 —— 对会拉偏均值的离群尖峰更稳健。', example: '去掉温度里的尖峰毛刺' },
   moving_average: { name: '移动平均', desc: '为每个数值列加上宽度 N 的滑动均值列。', example: '给电压加个 5 点滑动平均' },
@@ -20,6 +20,7 @@ export const ALGO_ZH: Record<string, { name: string; desc: string; example?: str
   data_prep: { name: '数据清洗', desc: '去重复行、去含缺失值的行,并重置索引。', example: '去掉重复行和有缺失的行' },
   fill_missing: { name: '缺失值填充', desc: '缺失值插补(线性/前向/后向/均值/中位数/常数)。', example: '用线性插值补上缺失值' },
   normalize: { name: '归一化 / 标准化', desc: '对选定数值列做 Min-Max、Z-score 或 Max-Abs 缩放。', example: '把各列归一化到 0–1' },
+  channel_check: { name: '测点通道检查', desc: '逐个通道算噪声、漂移、尖峰、掉线和缺失，再在通道之间横向比较，列出明显异常的测点。', example: '检查各测点通道，列出异常的测点' },
   outlier_detect: { name: '异常值检测', desc: '按列标记离群点:Tukey IQR、Z-score 或 Dixon Q 检验(小样本)。', example: '找出温度里的异常值' },
   pca: { name: '主成分分析 PCA', desc: '把数值列投影到 N 个主成分,可选核(RBF/多项式/sigmoid/cosine)。', example: '把这些列降到 2 维看看' },
   sensitivity: { name: '敏感性分析', desc: '按对输出的影响强弱给输入变量排序(相关 / Morris / 方差)。', example: '看哪个输入对温度影响最大' },
@@ -59,7 +60,9 @@ export const PARAM_ZH: Record<string, { label: string; hint?: string }> = {
   window: { label: '窗口大小(点数)', hint: '滑动窗口包含的数据点数,如 5、11' },
   cutoff_hz: { label: '截止频率 (Hz)', hint: '保留低于此频率的信号;噪声多为高频,可先试采样率的 1/10' },
   fs_hz: { label: '采样率 (Hz)', hint: '每秒采样点数;有时间列时≈1/时间间隔' },
-  kind: { label: '滤波类型', hint: 'lowpass=去高频噪声(最常用),highpass=去基线漂移' },
+  kind: { label: '滤波类型', hint: 'lowpass=去高频噪声(最常用),highpass=去基线漂移,bandstop=滤掉指定频带(如工频),bandpass=只留一个频带' },
+  bands: { label: '频带 (Hz)', hint: '带阻/带通用，例如 [[45,55],[145,155]]' },
+  threshold: { label: '判定阈值', hint: '通道偏离典型值多少倍判为异常，越大越宽松' },
   n_components: { label: '主成分个数' },
   iqr_k: { label: 'IQR 倍数', hint: 'Tukey 围栏系数,越大越宽松' },
   z_threshold: { label: 'Z 阈值', hint: '|z| 超过该值判为异常' },

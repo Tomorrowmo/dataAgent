@@ -166,24 +166,43 @@ def _butter_filter(
     fs_hz: float = 100.0,
     order: int = 4,
     kind: str = "lowpass",
+    bands: Optional[List[List[float]]] = None,
 ) -> pd.DataFrame:
+    """Zero-phase Butterworth. lowpass / highpass use `cutoff_hz`; bandstop /
+    bandpass use `bands` = [[lo, hi], ...] in Hz — bandstop removes every band
+    (e.g. mains hum: [[45, 55], [145, 155]]), bandpass keeps the first one."""
     from scipy.signal import butter, filtfilt
 
-    if kind not in ("lowpass", "highpass"):
-        raise ValueError("kind must be 'lowpass' or 'highpass'")
+    if kind not in ("lowpass", "highpass", "bandstop", "bandpass"):
+        raise ValueError("kind must be 'lowpass', 'highpass', 'bandstop' or 'bandpass'")
     nyq = 0.5 * fs_hz
-    wn = cutoff_hz / nyq
-    if not 0 < wn < 1:
-        raise ValueError(f"cutoff/Nyquist ratio out of (0,1) — got {wn}")
-    b, a = butter(order, wn, btype=kind)
+    if kind in ("lowpass", "highpass"):
+        wn = cutoff_hz / nyq
+        if not 0 < wn < 1:
+            raise ValueError(f"cutoff/Nyquist ratio out of (0,1) — got {wn}")
+        filters = [butter(order, wn, btype=kind)]
+    else:
+        if not bands:
+            raise ValueError("bandstop / bandpass need bands=[[low_hz, high_hz], ...]")
+        if isinstance(bands[0], (int, float)):
+            bands = [bands]                     # a single [lo, hi]
+        use = bands if kind == "bandstop" else bands[:1]
+        filters = []
+        for lo, hi in use:
+            lo, hi = float(lo), float(hi)
+            if not 0 < lo < hi < nyq:
+                raise ValueError(f"band [{lo}, {hi}] Hz must satisfy 0 < low < high < Nyquist ({nyq} Hz)")
+            # band filters double the order; keep the default response comparable
+            filters.append(butter(max(1, order // 2), [lo / nyq, hi / nyq], btype=kind))
     cols = _pick_numeric_columns(df, columns)
     out = df.copy()
     for c in cols:
         arr = df[c].astype(float).to_numpy()
-        if len(arr) > 3 * max(len(b), len(a)):
-            out[f"{c}_butter"] = filtfilt(b, a, arr)
-        else:
-            out[f"{c}_butter"] = arr  # too short to filter — pass through
+        y = arr
+        for b, a in filters:
+            if len(y) > 3 * max(len(b), len(a)):
+                y = filtfilt(b, a, y)
+        out[f"{c}_butter"] = y   # too short to filter → passes through unchanged
     return out
 
 
@@ -192,16 +211,22 @@ register_builtin(
         slug="butterworth_filter",
         name="Butterworth filter",
         category="filter",
-        description="Use to remove noise by frequency when you know the sampling rate — zero-phase Butterworth low-pass (kills high-freq noise) or high-pass (removes baseline drift).",
+        description=(
+            "Use to remove noise by frequency when you know the sampling rate — zero-phase Butterworth. "
+            "kind=lowpass (kills high-freq noise) / highpass (removes baseline drift) with cutoff_hz; "
+            "kind=bandstop with bands=[[45,55],[145,155]] removes narrow bands such as 50 Hz mains hum and its "
+            "harmonics (工频干扰); kind=bandpass keeps one band."
+        ),
         params_schema={
             "columns": {"type": "array", "items": "string", "required": False},
             "cutoff_hz": {"type": "number", "default": 1.0, "minimum": 0.0001},
             "fs_hz": {"type": "number", "default": 100.0, "minimum": 0.001},
             "order": {"type": "integer", "default": 4, "minimum": 1, "maximum": 10},
-            "kind": {"type": "string", "enum": ["lowpass", "highpass"], "default": "lowpass"},
+            "kind": {"type": "string", "enum": ["lowpass", "highpass", "bandstop", "bandpass"], "default": "lowpass"},
+            "bands": {"type": "array", "items": "array", "required": False},
         },
         returns="dataframe",
-        tags=["filter", "signal", "butterworth"],
+        tags=["filter", "signal", "butterworth", "notch"],
     ),
     _butter_filter,
 )
@@ -300,11 +325,19 @@ def _find_peaks(
     if height is not None:
         kw["height"] = height
     idx, props = find_peaks(y, **kw)
-    return pd.DataFrame({
+    out = pd.DataFrame({
         "peak_index": idx.astype(int),
         f"{column}_value": y[idx] if len(idx) else np.array([], dtype=float),
         "prominence": props.get("prominences", np.full(len(idx), np.nan)),
     })
+    # The rest of each peak's row — the x of the peak (alpha_deg → stall angle,
+    # frequency_hz → spectral peak) without a second lookup step. Without it the
+    # agent spent steps re-filtering rows by index and ran out of steps.
+    rows = df.iloc[idx].reset_index(drop=True)
+    for c in df.columns:
+        if c != column and c not in out.columns:
+            out[c] = rows[c].to_numpy() if len(idx) else rows[c]
+    return out
 
 
 register_builtin(
@@ -312,7 +345,7 @@ register_builtin(
         slug="find_peaks",
         name="Peak detection",
         category="filter",
-        description="Use to locate the peaks / local maxima in a signal — count them, find their positions and heights (e.g. cycle counting, picking spectral peaks). Returns one row per peak.",
+        description="Use to locate the peaks / local maxima in a signal — count them, find their positions and heights (e.g. cycle counting, picking spectral peaks, stall angle = the CL peak). Returns one row per peak with the peak's value, prominence and the other columns of that row (e.g. its alpha_deg or frequency_hz).",
         params_schema={
             "column": {"type": "string", "required": True},
             "prominence": {"type": "number", "required": False, "description": "Min peak prominence — raise it to ignore small bumps"},

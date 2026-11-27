@@ -47,16 +47,19 @@ def _signal() -> pd.DataFrame:
 
 def _doe() -> pd.DataFrame:
     """A 60-run design-of-experiments table — the 找主因/敏感性/相关 case.
-    Columns match the '示例·参数优化DOE' starter: drag is driven by thickness &
-    aoa, sweep is near-noise."""
+    Columns match the '示例·参数优化DOE' starter: drag is driven by aoa, then
+    thickness; camber barely and sweep not at all (home card 'doe_rank')."""
     import numpy as np
-    rng = np.random.default_rng(23)
+    # seed + coefficient picked so both home cards hold: ranking aoa > thickness > camber >
+    # sweep (≈0) for doe_rank, and drag ≈ 0.6·aoa² (R² > 0.9) for doe_fit
+    rng = np.random.default_rng(104)
     n = 60
     thickness = 8 + rng.uniform(0, 8, n)
     camber = rng.uniform(0, 4, n)
     aoa = -2 + rng.uniform(0, 10, n)
     sweep = rng.uniform(0, 30, n)
-    drag = 0.015 * thickness ** 2 + 0.6 * aoa ** 2 + 0.05 * camber + rng.normal(0, 1.5, n)
+    # thickness must beat the noise clearly, or its rank vs sweep flips with the sample
+    drag = 0.05 * thickness ** 2 + 0.6 * aoa ** 2 + 0.05 * camber + rng.normal(0, 1.5, n)
     lift = 1.3 * aoa + 0.9 * camber - 0.08 * thickness + rng.normal(0, 0.5, n)
     mass = 2.2 * thickness + rng.normal(0, 0.8, n)
     return pd.DataFrame({
@@ -109,7 +112,7 @@ def _blobs() -> pd.DataFrame:
 # in sync with the frontend STARTERS so seeds and starters never diverge.
 SEED_DATASETS: List[Tuple[str, str, str, Any]] = [
     ("示例·周期信号", "带噪声和突变尖峰的一维信号:用来试 去噪 / 找异常 / 找周期。", "csv", _signal),
-    ("示例·参数优化DOE", "60 组气动设计实验(DOE):thickness/camber/aoa/sweep 等输入对 drag 的影响——试 找主因 / 相关性 / 降维。", "csv", _doe),
+    ("示例·参数优化DOE", "60 组气动设计实验(DOE)。设计参数(输入):thickness、camber、aoa、sweep;结果(输出):drag、lift、mass——试 找主因 / 相关性 / 降维。", "csv", _doe),
     ("示例·质量过程数据", "按 batch 分组的质量数据,故意带缺失值和异常点:用来试 清洗 / 分组对比。", "csv", _quality),
     ("示例·散点曲线", "采样不均匀的 x/y 散点,围绕一条光滑曲线:用来试 拟合 / 插值。", "csv", _scatter),
     ("示例·分组数据", "三簇高斯分布的点(f1/f2/f3):用来试 自动分组 / 聚类。", "csv", _blobs),

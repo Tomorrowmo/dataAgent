@@ -10,7 +10,7 @@ import AnalysisIcon from '@/components/AnalysisIcon';
 import { BUILTIN_RESULTS, DEFAULT_EXAMPLES, SAMPLES, normalizeExamples, snapshotChart, type ExampleKpi, type ExampleQuestion, type ExamplesConfig } from '@/lib/homeExamples';
 import type { FocusAlgo } from '@/components/AlgorithmsView';
 import { runStepsOf, flowFromSteps, type RunStep } from '@/lib/flowSteps';
-import { api, streamChat, attachTurn, stopTurn, type ChatMessage, type TemplateStep, type FlowTemplate, type Conversation, type Dataset, type DatasetProfile, type UploadResp, type Skill } from '@/lib/api';
+import { api, streamChat, attachTurn, stopTurn, uploadWordTemplate, downloadFile, type WordReportOptions, type WordTemplate, type ChatMessage, type TemplateStep, type FlowTemplate, type Conversation, type Dataset, type DatasetProfile, type UploadResp, type Skill } from '@/lib/api';
 import { useT, useLangStore } from '@/lib/i18n';
 import { useAlgoNames, useAlgoLookup } from '@/lib/useAlgoNames';
 import { STARTERS, type Starter } from '@/lib/recipes';
@@ -21,6 +21,11 @@ import SaveToolModal from '@/components/SaveToolModal';
 import WorkbenchPanel, { useWorkbenchOpen, resolvedStarts, type Event as WbEvent } from '@/components/WorkbenchPanel';
 
 type Event = { kind: string; payload: Record<string, unknown> };
+
+function requestsWordReport(text: string, skillSelected: boolean) {
+  return /(?:导出|输出|生成|下载|做成|写成|转成|保存为).{0,16}(?:word|docx)(?![a-z0-9_])|(?:word|docx).{0,12}(?:格式|报告|导出|下载)/i.test(text)
+    || (skillSelected && /(?:导出|输出|生成|下载).{0,12}报告/.test(text));
+}
 
 type DisplayMsg = {
   id: string;
@@ -98,6 +103,12 @@ export default function ChatView({
   useEffect(() => { if (skillsRestored.current) writeIds(SKILLS_KEY, activeSkills); }, [activeSkills]);
   const toggleSkill = (id: number) => setActiveSkills((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
   const [input, setInput] = useState('');
+  const [reportOptionsOpen, setReportOptionsOpen] = useState(false);
+  const [reportMode, setReportMode] = useState<WordReportOptions['mode']>('trial');
+  const [wordTemplate, setWordTemplate] = useState<WordTemplate | null>(null);
+  const [templateUploading, setTemplateUploading] = useState(false);
+  const [templateError, setTemplateError] = useState('');
+  const templateInput = useRef<HTMLInputElement>(null);
   // Dataset @-mention: typing "@" suggests datasets; picking one makes it the input.
   const [mention, setMention] = useState<{ query: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -626,9 +637,35 @@ export default function ChatView({
     inputAreaRef.current?.focus();
   }
 
-  async function send(maybeText?: string, dsOverride?: number[]) {
+  const wordSkillSelected = skills.some((s) => s.slug === 'word_analysis_report' && activeSkills.includes(s.id));
+  const showReportOptions = reportOptionsOpen || requestsWordReport(input, wordSkillSelected);
+
+  async function importReportTemplate(file: File) {
+    setTemplateError('');
+    setTemplateUploading(true);
+    try {
+      setWordTemplate(await uploadWordTemplate(file));
+      setReportMode('imported');
+    } catch (e) {
+      setTemplateError((e as Error).message);
+    } finally {
+      setTemplateUploading(false);
+    }
+  }
+
+  async function send(maybeText?: string, dsOverride?: number[], opts?: { pinInput?: boolean }) {
     const userText = (maybeText ?? input).trim();
     if (!userText || busy) return;
+    let wordReport: WordReportOptions | undefined;
+    if (requestsWordReport(userText, wordSkillSelected) || (!maybeText && reportOptionsOpen)) {
+      if (templateUploading) return;
+      if (reportMode === 'imported') {
+        if (!wordTemplate) return;
+        wordReport = { mode: 'imported', template_ref: wordTemplate.ref };
+      } else {
+        wordReport = { mode: reportMode };
+      }
+    }
     // Snapshot & clear the attached image up front: it belongs to THIS message.
     const imgRef = chatImage?.ref ?? null;
     const imgName = chatImage?.name;
@@ -638,6 +675,7 @@ export default function ChatView({
     setBusy(true);
     wb.auto();   // something to show now — open the workbench unless the user chose otherwise
     setInput('');
+    setReportOptionsOpen(false);
     setMention(null);
     // The message is going out — retire the chip. The dataset stays selected
     // in the header dropdown, so the user still sees what's attached to the
@@ -681,7 +719,7 @@ export default function ChatView({
     const handle = turnHandler(convId);
     try {
       await streamChat(convId, userText, dsIds[0] ?? null, (ev) => { handle(ev as Event); }, dsIds, ac.signal, imgRef,
-        activeSkills.filter((id) => skills.some((x) => x.id === id)));
+        activeSkills.filter((id) => skills.some((x) => x.id === id)), opts?.pinInput, wordReport);
       // The turn may have advanced the cross-turn pipeline head — refresh the chip.
       refreshPipeline(convId);
       // Digitizing an image can create a new dataset — refresh so it appears.
@@ -831,7 +869,7 @@ export default function ChatView({
             onViewDataset={onViewDataset}
           />
         ) : (
-          messages.map((m) => (
+          messages.map((m, mi) => (
             <MessageBubble
               key={m.id}
               msg={m}
@@ -839,6 +877,12 @@ export default function ChatView({
               liveThought={m.pending ? liveThought : ''}
               turnStartedAt={m.pending ? turnStartedAt : undefined}
               onSuggest={busy ? undefined : (p) => send(p)}
+              isLast={mi === messages.length - 1}
+              onChooseInput={busy ? undefined : (o, ask, step) => {
+                setActiveDatasets([o.dataset_id]);
+                send(`改用${o.label}（${o.rows} 行）继续上一步没做完的「${step || '这一步'}」，前面已算出的结果不用重算。（原问题：${ask}）`,
+                  [o.dataset_id], { pinInput: true });
+              }}
               reviewedSlugs={reviewedSlugs}
               onToolKept={(slug) => setReviewedSlugs((prev) => new Set(prev).add(slug))}
               onOpenAlgorithm={onOpenAlgorithm}
@@ -959,6 +1003,46 @@ export default function ChatView({
         <DataBar lang={lang} datasets={pickerDatasets} activeIds={activeDatasets} dsById={dsById} primaryId={primaryId}
           onToggle={toggleDataset} pipeline={pipeline} onResetPipeline={resetPipeline} openSignal={pickerSignal}
           right={<SkillBar skills={skills} active={activeSkills} onToggle={toggleSkill} />} />
+        {showReportOptions && !busy && (
+          <div className="border-t border-ink-200 px-1 py-2 text-xs text-ink-600">
+            <div className="flex flex-wrap items-center gap-2">
+              <label htmlFor="word-report-mode" className="font-medium text-ink-800">Word 导出</label>
+              <select id="word-report-mode" value={reportMode} disabled={templateUploading}
+                onChange={(event) => {
+                  const mode = event.target.value;
+                  if (mode === 'trial' || mode === 'direct' || (mode === 'imported' && wordTemplate)) setReportMode(mode);
+                }} className="rounded border border-ink-200 bg-white px-2 py-1">
+                <option value="trial">试验报告模板</option>
+                <option value="direct">直接导出</option>
+                {wordTemplate && <option value="imported">{wordTemplate.name}</option>}
+              </select>
+              <button type="button" onClick={() => templateInput.current?.click()} disabled={templateUploading}
+                className="rounded px-2 py-1 text-brand-700 hover:bg-brand-50 disabled:opacity-50">
+                {templateUploading ? '正在读取模板…' : '导入模板'}
+              </button>
+              <input ref={templateInput} type="file" accept=".docx" className="hidden"
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  if (file) void importReportTemplate(file);
+                  event.target.value = '';
+                }} />
+            </div>
+            {reportMode === 'imported' && wordTemplate && (
+              <div className="mt-1 flex flex-wrap items-center gap-2">
+                <span>{wordTemplate.page_width_mm} × {wordTemplate.page_height_mm} mm
+                  {wordTemplate.body_font ? ` · ${wordTemplate.body_font}` : ''}
+                  {wordTemplate.body_font_pt ? ` ${wordTemplate.body_font_pt} pt` : ''}</span>
+                <button type="button" className="text-brand-700 underline"
+                  onClick={() => {
+                    setTemplateError('');
+                    void downloadFile(`/chat/word-report/templates/${encodeURIComponent(wordTemplate.ref.split('/').pop()!)}/preview`, '模板预览.docx')
+                      .catch((error: Error) => setTemplateError(error.message));
+                  }}>下载模板预览</button>
+              </div>
+            )}
+            {templateError && <p role="alert" className="mt-1 text-danger-600">{templateError}</p>}
+          </div>
+        )}
         <div className={`flex gap-2 items-end rounded-[10px] bg-white pl-3.5 pr-2 py-2 transition-shadow ${dragOver
           ? 'shadow-[0_0_0_2px_#2b4c6f,0_0_0_6px_#eef3f8]'
           : 'shadow-[0_0_0_1px_#dfe2e6,0_4px_16px_-6px_rgba(22,25,29,0.12)] focus-within:shadow-[0_0_0_1px_#2b4c6f,0_0_0_4px_#eef3f8]'}`}>
@@ -1004,6 +1088,12 @@ export default function ChatView({
             className="hidden"
             onChange={(e) => { const f = e.target.files?.[0]; if (f) attachChatImage(f); e.target.value = ''; }}
           />
+          <button type="button" onClick={() => setReportOptionsOpen((value) => !value)}
+            title="Word 导出选项" aria-label="Word 导出选项" aria-expanded={showReportOptions}
+            disabled={busy || requestsWordReport(input, wordSkillSelected)}
+            className="w-8 h-8 rounded-md text-ink-500 hover:bg-ink-100 disabled:opacity-50 grid place-items-center shrink-0">
+            <FileText className="w-4 h-4" />
+          </button>
           <button
             onClick={() => chatImageInputRef.current?.click()}
             title="附一张图让 AI 分析(曲线图/示意图/照片)"
@@ -1023,7 +1113,7 @@ export default function ChatView({
           ) : (
             <button
               onClick={() => send()}
-              disabled={!input.trim()}
+              disabled={!input.trim() || (showReportOptions && templateUploading)}
               className="h-8 px-3.5 rounded-md bg-brand-600 text-white text-[13px] hover:bg-brand-700 disabled:opacity-50 flex items-center gap-1.5 shrink-0"
             >
               <Send className="w-4 h-4" />
@@ -1683,8 +1773,9 @@ function Typewriter({ text }: { text: string }) {
   return <Markdown>{text.slice(0, shown)}</Markdown>;
 }
 
-function MessageBubble({ msg, t, liveThought = '', turnStartedAt, onSuggest, reviewedSlugs, onToolKept, onOpenAlgorithm, activeSkills, onEnableSkill, conversationId, datasetIds, onReran, reran = false, dsById, onOpenInLibrary }: {
+function MessageBubble({ msg, t, liveThought = '', turnStartedAt, onSuggest, isLast = false, onChooseInput, reviewedSlugs, onToolKept, onOpenAlgorithm, activeSkills, onEnableSkill, conversationId, datasetIds, onReran, reran = false, dsById, onOpenInLibrary }: {
   msg: DisplayMsg; t: (k: string) => string; liveThought?: string; turnStartedAt?: number; onSuggest?: (prompt: string) => void;
+  isLast?: boolean; onChooseInput?: (option: InputOption, ask: string, step?: string) => void;
   reviewedSlugs?: Set<string>; onToolKept?: (slug: string) => void; onOpenAlgorithm?: (slug: string) => void;
   activeSkills?: number[]; onEnableSkill?: (id: number) => void;
   conversationId?: number | null; datasetIds?: Set<number>; onReran?: (m: ChatMessage) => void; reran?: boolean;
@@ -1728,6 +1819,7 @@ function MessageBubble({ msg, t, liveThought = '', turnStartedAt, onSuggest, rev
   }
   const finalEvent = [...events].reverse().find((e) => e.kind === 'final');
   // Grounded follow-ups the agent proposed for this turn — one click sends one.
+  const inputChoice = (finalEvent?.payload as { input_choice?: InputChoice } | undefined)?.input_choice;
   const rawSug = (finalEvent?.payload as { suggestions?: unknown } | undefined)?.suggestions;
   const suggestions: string[] = Array.isArray(rawSug)
     ? rawSug.filter((s): s is string => typeof s === 'string' && s.trim().length > 0).slice(0, 3)
@@ -1809,7 +1901,10 @@ function MessageBubble({ msg, t, liveThought = '', turnStartedAt, onSuggest, rev
             })}
           </div>
         )}
-        {!msg.pending && suggestions.length > 0 && onSuggest && (
+        {!msg.pending && inputChoice && (
+          <InputChoiceCard choice={inputChoice} active={isLast} onChoose={onChooseInput} />
+        )}
+        {!msg.pending && suggestions.length > 0 && onSuggest && !inputChoice && (
           <div className="mt-3 pt-3 border-t border-ink-100/70">
             <div className="text-[11px] text-ink-400 mb-1.5">接下来可以</div>
             <div className="flex flex-wrap gap-1.5">
@@ -2117,11 +2212,12 @@ function EventChip({ ev, active = true, t }: { ev: Event; active?: boolean; t: (
     if (!result) return null;
     // An interactive chart the agent generated for this dataset.
     if (result.kind === 'chart' && result.chart) {
-      return <ChartPanel spec={result.chart} />;
+      return <><StepInputNote note={(result as { input_note?: StepInput }).input_note} /><ChartPanel spec={result.chart} /></>;
     }
     // Batch plotting (批量出图): one chart per file / per column, shown in a grid.
     if (result.kind === 'chart_batch' && Array.isArray(result.charts) && result.charts.length > 0) {
-      return (
+      return (<>
+        <StepInputNote note={(result as { input_note?: StepInput }).input_note} />
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 my-1">
           {result.charts.map((c, i) => (
             <div key={i} className="rounded-xl ring-1 ring-ink-200 bg-white p-2">
@@ -2129,7 +2225,7 @@ function EventChip({ ev, active = true, t }: { ev: Event; active?: boolean; t: (
             </div>
           ))}
         </div>
-      );
+      </>);
     }
     if (result.tools) {
       return <div className="text-xs text-ink-500 mb-2">{t('chat.found')} {(result.tools as unknown[]).length} {t('chat.tools')}</div>;
@@ -2169,6 +2265,51 @@ type StepInput = { source?: boolean; from?: string; rows?: number; source_rows?:
 /** Which table a run_tool step actually read. Chaining onto the previous step is
  *  the default; this makes it visible, and flags it when that table has fewer
  *  rows than the source (the case that silently produced wrong stall angles). */
+// 输入选择（链式输入 · 第 3 层）：需要完整序列的步骤接在零散的几行上时，本轮先停下，
+// 已算出的结果照常显示，再让用户选用哪份数据从这一步接着算。效果图：pk/claude/输入选择效果图.html
+type InputOption = { dataset_id: number; label: string; rows: number; columns?: string[]; recommended?: boolean };
+type InputChoice = { question: string; reason: string; step?: string; options: InputOption[]; ask: string };
+
+function InputChoiceCard({ choice, active, onChoose }: { choice: InputChoice; active: boolean; onChoose?: (o: InputOption, ask: string, step?: string) => void }) {
+  const opts = Array.isArray(choice.options) ? choice.options : [];
+  const [sel, setSel] = useState(() => Math.max(0, opts.findIndex((o) => o.recommended)));
+  if (!opts.length) return null;
+  const maxRows = Math.max(...opts.map((o) => o.rows || 0));
+  const usable = active && !!onChoose;
+  return (
+    <div className="mt-3.5 pt-3 border-t border-ink-150">
+      <div className="text-sm font-medium text-ink-900">{choice.question}</div>
+      <div className="text-xs text-ink-600 mt-0.5 leading-relaxed">{choice.reason}</div>
+      <div className="mt-2.5 rounded-md ring-1 ring-ink-200 overflow-hidden">
+        {opts.map((o, i) => (
+          <button type="button" key={i} disabled={!usable} onClick={() => setSel(i)}
+            className={`w-full grid grid-cols-[16px_1fr_auto] gap-2.5 items-center px-3 py-2 text-left border-t border-ink-150 first:border-t-0
+              ${sel === i && usable ? 'bg-brand-50' : 'bg-white'} ${usable ? 'hover:bg-ink-50' : 'cursor-default'}`}>
+            <span className={`w-3.5 h-3.5 rounded-full ${sel === i && usable ? 'shadow-[inset_0_0_0_4.5px_#2b4c6f]' : 'shadow-[inset_0_0_0_1.5px_#c6cbd1]'}`} />
+            <span className="min-w-0">
+              <span className="flex items-center gap-2 text-[13px] text-ink-800">
+                <span className="truncate">{o.label}</span>
+                {o.recommended && <span className="shrink-0 text-[10px] font-medium text-brand-600 ring-1 ring-brand-400 rounded px-1">推荐</span>}
+              </span>
+              {o.columns && o.columns.length > 0 && <span className="block mt-0.5 font-mono text-[11px] text-ink-500 truncate">{o.columns.join(' · ')}</span>}
+            </span>
+            <span className={`font-mono text-xs whitespace-nowrap ${o.rows * 10 <= maxRows ? 'text-warning-700' : 'text-ink-600'}`}>{o.rows} 行</span>
+          </button>
+        ))}
+      </div>
+      {usable ? (
+        <div className="flex items-center gap-2.5 mt-2.5">
+          <button type="button" onClick={() => onChoose!(opts[sel], choice.ask, choice.step)}
+            className="h-[30px] px-3 rounded text-[13px] bg-brand-600 text-white hover:bg-brand-700">用这份数据继续</button>
+          <span className="text-xs text-hint">也可以直接在输入框里说明要用哪份数据</span>
+        </div>
+      ) : (
+        <div className="mt-2 text-xs text-ink-500">{active ? '正在回答，稍后可选择' : '已在后面的对话里继续'}</div>
+      )}
+    </div>
+  );
+}
+
 function StepInputNote({ note, ranOn }: { note?: StepInput; ranOn?: string }) {
   if (ranOn) return <div className="text-[11px] text-amber-700 mb-0.5">输入:{ranOn}</div>;
   if (!note) return null;

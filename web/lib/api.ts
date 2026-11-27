@@ -163,6 +163,15 @@ export const api = {
     request<{ ok: boolean; count: number }>('POST', '/datasets/retention', { ids, action }),
   retentionPolicy: () => request<RetentionPolicy>('GET', '/datasets/retention/policy'),
   setRetentionPolicy: (p: Partial<RetentionPolicy>) => request<RetentionPolicy>('PUT', '/datasets/retention/policy', p),
+
+  // A2A (Agent2Agent) external access — admins only.
+  a2aSettings: () => request<A2ASettings>('GET', '/a2a/settings'),
+  setA2ASettings: (p: Partial<Omit<A2ASettings, 'detected_url'>>) => request<A2ASettings & { canceled_queued: number }>('PUT', '/a2a/settings', p),
+  a2aKeys: () => request<A2AKey[]>('GET', '/a2a/keys'),
+  createA2AKey: (name: string, user_id: number) => request<A2AKey & { key: string }>('POST', '/a2a/keys', { name, user_id }),
+  revokeA2AKey: (id: number) => request<{ ok: boolean }>('DELETE', `/a2a/keys/${id}`),
+  a2aTasks: (limit = 20) => request<A2ATaskRow[]>('GET', `/a2a/tasks?limit=${limit}`),
+  a2aUsers: () => request<A2AUser[]>('GET', '/a2a/users'),
   /** 「产生于」: the run behind a dataset and whether it can be re-run / reproduced. */
   datasetProvenance: (id: number) => request<DatasetProvenance>('GET', `/datasets/${id}/provenance`),
   datasetRerun: (id: number) => request<RunAgain>('POST', `/datasets/${id}/rerun`),
@@ -587,7 +596,15 @@ export type GenerationResult = {
   all_tests_passed: boolean;
 };
 
-export type Conversation = { id: number; title: string; dataset_id: number | null; created_at?: string | null };
+export type Conversation = { id: number; title: string; dataset_id: number | null; created_at?: string | null; source?: string };
+
+export type A2ASettings = { enabled: boolean; public_url: string; allow_private_urls: boolean; show_thought: boolean; detected_url: string };
+export type A2AKey = { id: number; name: string; prefix: string; user_id: number; user: string; user_email: string;
+  created_at: string; last_used_at: string | null; revoked: boolean };
+export type A2AUser = { id: number; email: string; name: string; llm_ready: boolean };
+export type A2ATaskRow = { id: string; context_id: string; conversation_id: number; key: string; state: string; text: string;
+  status_text: string; protocol: string; attempt: number; created_at: string; duration_s: number | null; partial: boolean;
+  owner_id: number; owner: string; queue_position: number | null };
 
 export type TemplateStep = {
   action: string; slug?: string; params?: Record<string, unknown>; label?: string;
@@ -737,6 +754,25 @@ export async function streamDatasetClean(
   }
 }
 
+export type WordReportOptions =
+  | { mode: 'trial' | 'direct' }
+  | { mode: 'imported'; template_ref: string };
+
+export type WordTemplate = {
+  ref: string;
+  name: string;
+  page_width_mm: number;
+  page_height_mm: number;
+  body_font: string | null;
+  body_font_pt: number | null;
+};
+
+export function uploadWordTemplate(file: File) {
+  const form = new FormData();
+  form.append('file', file);
+  return request<WordTemplate>('POST', '/chat/word-report/templates', form);
+}
+
 export async function streamChat(
   convId: number,
   message: string,
@@ -746,6 +782,8 @@ export async function streamChat(
   signal?: AbortSignal,
   image_ref?: string | null,
   skill_ids?: number[],
+  pin_input?: boolean,   // the user picked the input data on a 输入选择 card
+  word_report?: WordReportOptions,
 ): Promise<void> {
   const token = getToken();
   // SSE must bypass the Next dev rewrites proxy — it BUFFERS streaming responses,
@@ -760,7 +798,7 @@ export async function streamChat(
       'Content-Type': 'application/json',
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
-    body: JSON.stringify({ message, dataset_id, dataset_ids, image_ref: image_ref ?? undefined, skill_ids }),
+    body: JSON.stringify({ message, dataset_id, dataset_ids, image_ref: image_ref ?? undefined, skill_ids, pin_input: pin_input || undefined, word_report }),
     signal,
   });
   if (!r.ok || !r.body) {

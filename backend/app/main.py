@@ -119,6 +119,11 @@ def _warmup(app: "FastAPI") -> None:
         app.include_router(mappings_api.router, prefix="/api")
         app.include_router(skills_api.router, prefix="/api")
         app.include_router(home_api.router, prefix="/api")
+        # A2A (Agent2Agent): other agents call this one. Routes self-404 while the
+        # admin switch (设置 → A2A 对外访问) is off.
+        from .a2a import router as a2a_router
+        app.include_router(a2a_router.public_router)
+        app.include_router(a2a_router.admin_router, prefix="/api")
         app.openapi_schema = None  # invalidate cache so the new routes appear in /openapi.json
 
         # Touch sklearn/scipy too while we're paying the cold-scan cost, so the
@@ -179,9 +184,18 @@ async def lifespan(app: FastAPI):
         retention_task = _asyncio.create_task(daily_loop())
     except Exception:  # noqa: BLE001
         logger.exception("could not start the retention job")
+    # A2A: re-queue tasks a restart interrupted, once the routers are mounted.
+    a2a_recover = None
+    try:
+        from .a2a.runner import recover_when_ready
+        a2a_recover = _asyncio.create_task(recover_when_ready(_WARM))
+    except Exception:  # noqa: BLE001
+        logger.exception("could not schedule A2A recovery")
     yield
     if retention_task is not None:
         retention_task.cancel()
+    if a2a_recover is not None:
+        a2a_recover.cancel()
 
 
 app = FastAPI(title="RLab Cortex Data Agent API", version=APP_VERSION, lifespan=lifespan)

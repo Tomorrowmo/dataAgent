@@ -1,10 +1,10 @@
 import asyncio
 import json
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -43,6 +43,7 @@ class ConvResp(BaseModel):
     title: str
     dataset_id: Optional[int]
     created_at: Optional[str] = None
+    source: str = ""          # "" = web, "a2a" = started by another agent
 
 
 class MessageResp(BaseModel):
@@ -74,7 +75,8 @@ async def list_convs(user: User = Depends(current_user), session: AsyncSession =
     rows = (await session.execute(
         select(Conversation).where(Conversation.owner_id == user.id).order_by(Conversation.id.desc())
     )).scalars().all()
-    return [ConvResp(id=c.id, title=c.title, dataset_id=c.dataset_id, created_at=c.created_at.isoformat() if c.created_at else None) for c in rows]
+    return [ConvResp(id=c.id, title=c.title, dataset_id=c.dataset_id, created_at=c.created_at.isoformat() if c.created_at else None,
+                     source=c.source or "") for c in rows]
 
 
 class RenameConvReq(BaseModel):
@@ -237,6 +239,11 @@ async def reset_pipeline(
     return {"ok": True}
 
 
+class WordReportOptions(BaseModel):
+    mode: Literal["trial", "direct", "imported"]
+    template_ref: Optional[str] = Field(default=None, max_length=240)
+
+
 class SendReq(BaseModel):
     message: str
     dataset_id: Optional[int] = None
@@ -247,11 +254,72 @@ class SendReq(BaseModel):
     # Multi-dataset: the full set of datasets active in this turn. The first is
     # treated as PRIMARY. Falls back to dataset_id / the conversation's dataset.
     dataset_ids: Optional[List[int]] = None
+    # The user chose the input data explicitly (输入选择卡片): run on dataset_ids as
+    # given — don't resume the conversation's pipeline head on top of it.
+    pin_input: bool = False
     # An image the user attached to THIS message (a chart/plot/diagram to analyze
     # or digitize). Ref = the token returned by POST /chat/upload-image. The agent
     # sees it and can call `analyze_image`. Distinct from dataset upload (which
     # OCRs a table); here the image is analysis context driven by the question.
     image_ref: Optional[str] = None
+    word_report: Optional[WordReportOptions] = None
+
+
+@router.post("/word-report/templates")
+async def upload_word_template(file: UploadFile = File(...), user: User = Depends(current_user)):
+    from ..services import storage
+    from ..services.word_report import MAX_TEMPLATE_BYTES, prepare_template
+
+    name = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    if not name.lower().endswith(".docx"):
+        raise HTTPException(400, "请选择 .docx 模板。")
+    data = await file.read(MAX_TEMPLATE_BYTES + 1)
+    try:
+        clean, info = await asyncio.to_thread(prepare_template, data)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    path = storage.new_file(storage.user_dir(user.id, "word_templates"), stem="template", suffix=".docx")
+    with path.open("xb") as output:
+        output.write(clean)
+    return {"ref": storage.to_rel(path), "name": name, **info}
+
+
+def _read_word_template(owner_id: int, ref: str) -> bytes:
+    from ..services import storage
+    from ..services.word_report import MAX_TEMPLATE_BYTES
+
+    try:
+        path = storage.resolve_owned(ref, owner_id)
+        if path.parent != storage.user_dir(owner_id, "word_templates").resolve() or path.suffix != ".docx":
+            raise storage.PathNotOwned()
+        with path.open("rb") as template:
+            data = template.read(MAX_TEMPLATE_BYTES + 1)
+        if not data or len(data) > MAX_TEMPLATE_BYTES:
+            raise ValueError()
+        return data
+    except (OSError, ValueError, storage.PathNotOwned) as exc:
+        raise HTTPException(400, "模板不可用，请重新导入。") from exc
+
+
+@router.get("/word-report/templates/{filename}/preview")
+async def preview_word_template(filename: str, user: User = Depends(current_user)):
+    from ..services.word_report import export_docx
+
+    template = _read_word_template(user.id, f"user_{user.id}/word_templates/{filename}")
+    preview = await asyncio.to_thread(export_docx, {
+        "title": "试验报告模板预览",
+        "summary": ["此示例用于查看模板中的正文、标题和页面样式。"],
+        "sources": ["模板预览示例"],
+        "sections": [{
+            "title": "试验结果",
+            "paragraphs": ["正式报告会在此处列出分析结果和证据。"],
+            "table": {"title": "指标示例", "headers": ["指标", "结果"], "rows": [["示例指标", "1.00"]]},
+        }],
+    }, "imported", template)
+    return Response(preview["content"],
+                    media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={"Content-Disposition": 'attachment; filename="template-preview.docx"',
+                             "Cache-Control": "private, no-store"})
 
 
 @router.post("/upload-image")
@@ -293,22 +361,56 @@ async def send_message(
         raise HTTPException(404, "conversation not found")
     if chat_turns.running(conv.id, user.id) is not None:
         raise HTTPException(409, "上一条回答还在生成，等它完成或先停止再发送。")
+    from ..a2a import runner as a2a_runner
+    if a2a_runner.busy(conv.id):
+        raise HTTPException(409, "这个会话里有外部智能体（A2A）的任务在排队执行，等它们完成后再发送。")
 
+    word_template = None
+    if body.word_report and body.word_report.mode == "imported":
+        word_template = _read_word_template(user.id, body.word_report.template_ref or "")
+
+    datasets, image_ref, image_fresh = await resolve_turn_inputs(
+        session, conv, user.id, dataset_ids=body.dataset_ids, dataset_id=body.dataset_id,
+        image_ref=body.image_ref,
+    )
+    _, history = await persist_user_message(session, conv, body.message, image_ref=image_ref, datasets=datasets)
+
+    llm = llm_for(user)
+    if not llm.is_configured:
+        raise HTTPException(400, "no LLM key configured. Set a DeepSeek key in Settings.")
+
+    turn = start_turn(conv.id, user.id, llm=llm, datasets=datasets, history=history, message=body.message,
+                      image_ref=image_ref, image_fresh=image_fresh, skill_ids=body.skill_ids,
+                      pin_input=bool(body.pin_input),
+                      word_report_mode=body.word_report.mode if body.word_report else None,
+                      word_template=word_template)
+    return StreamingResponse(turn.follow(0), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+# ── Turn preparation, shared by the web chat (/send) and the A2A adapter ─────
+
+async def resolve_turn_inputs(
+    session: AsyncSession, conv: Conversation, owner_id: int, *,
+    dataset_ids: Optional[List[int]] = None, dataset_id: Optional[int] = None,
+    image_ref: Optional[str] = None,
+) -> "tuple[List[Dataset], Optional[str], bool]":
+    """The datasets and image a turn runs on: (datasets, image_ref, image_fresh).
+    Also persists the primary dataset as the conversation's dataset."""
     # Resolve the active dataset set: explicit dataset_ids (primary first) win,
     # then dataset_id, then the conversation's stored dataset. Dedupe, keep order.
     id_order: List[int] = []
-    for did in (body.dataset_ids or []):
+    for did in (dataset_ids or []):
         if did not in id_order:
             id_order.append(did)
-    if body.dataset_id and body.dataset_id not in id_order:
-        id_order.append(body.dataset_id)
+    if dataset_id and dataset_id not in id_order:
+        id_order.append(dataset_id)
     if conv.dataset_id and conv.dataset_id not in id_order:
         id_order.append(conv.dataset_id)
 
     datasets: List[Dataset] = []
     for did in id_order:
         ds = (await session.execute(
-            select(Dataset).where(Dataset.id == did, Dataset.owner_id == user.id)
+            select(Dataset).where(Dataset.id == did, Dataset.owner_id == owner_id)
         )).scalar_one_or_none()
         if ds is not None and (ds.state or "active") != "cleaned":   # cleaned data can't be analysed
             datasets.append(ds)
@@ -323,22 +425,22 @@ async def send_message(
     # after one message. So when nothing new is attached, reuse the most recent
     # prior image in this conversation that's still on disk.
     from pathlib import Path as _Path
-    image_ref: Optional[str] = None
+    resolved: Optional[str] = None
     image_fresh = False  # True only when THIS message carried a new image
-    from ..services.storage import PathNotOwned, resolve_owned, to_rel
+    from ..services.storage import PathNotOwned, resolve_owned
 
     def _own_image(ref: str) -> Optional[_Path]:
         try:
-            p = resolve_owned(ref, user.id)     # must sit inside the sender's directory
+            p = resolve_owned(ref, owner_id)     # must sit inside the sender's directory
         except PathNotOwned:
             return None
         return p if p.exists() and p.is_file() else None
 
-    if body.image_ref:
-        p = _own_image(body.image_ref)
+    if image_ref:
+        p = _own_image(image_ref)
         if p is None:
             raise HTTPException(400, "图片引用无效或已过期,请重新上传图片。")
-        image_ref = str(p)
+        resolved = str(p)
         image_fresh = True
     else:
         prior = (await session.execute(
@@ -349,48 +451,68 @@ async def send_message(
             ref = (m.meta or {}).get("image_ref")
             p = _own_image(ref) if ref else None
             if p is not None:
-                image_ref = str(p)
+                resolved = str(p)
                 break
+    return datasets, resolved, image_fresh
 
-    # Persist user message immediately. Record the image on meta so a reload shows
-    # "(附了一张图)" and the ref survives (best-effort; temp files are transient).
+
+async def persist_user_message(
+    session: AsyncSession, conv: Conversation, message: str, *,
+    image_ref: Optional[str], datasets: List[Dataset], extra_meta: Optional[Dict[str, Any]] = None,
+) -> "tuple[Message, List[Dict[str, str]]]":
+    """Save the user's message, then return it with the history before it."""
+    from ..services.storage import to_rel
+    # Record the image on meta so a reload shows "(附了一张图)" and the ref
+    # survives (best-effort; temp files are transient).
     user_msg = Message(
-        conversation_id=conv.id, role="user", content=body.message,
+        conversation_id=conv.id, role="user", content=message,
         meta={
             **({"image_ref": to_rel(image_ref)} if image_ref else {}),   # stored relative, never a server path
             # Every source dataset loaded for this turn (primary first): reopening the
             # conversation restores ALL of them, not just the primary — a second
             # dataset used only for comparison would otherwise silently drop out.
             **({"dataset_ids": [d.id for d in datasets]} if datasets else {}),
+            **(extra_meta or {}),
         },
     )
     session.add(user_msg)
     await session.commit()
+    return user_msg, await history_before(session, conv.id, user_msg.id)
 
-    # Load full history for context.
-    history_rows = (await session.execute(
-        select(Message).where(Message.conversation_id == conv.id, Message.role.in_(["user", "assistant"]))
+
+async def history_before(session: AsyncSession, conv_id: int, message_id: int) -> List[Dict[str, str]]:
+    """The conversation's user/assistant messages older than `message_id` — the
+    context for the turn that answers that message."""
+    rows = (await session.execute(
+        select(Message).where(Message.conversation_id == conv_id, Message.role.in_(["user", "assistant"]),
+                              Message.id < message_id)
         .order_by(Message.id)
     )).scalars().all()
-    history = [{"role": m.role, "content": m.content} for m in history_rows[:-1]]  # exclude the just-added one
+    return [{"role": m.role, "content": m.content} for m in rows]
 
-    llm = llm_for(user)
-    if not llm.is_configured:
-        raise HTTPException(400, "no LLM key configured. Set a DeepSeek key in Settings.")
 
-    # Everything the turn needs, as plain values: it runs in its OWN task and DB
-    # session (see services/chat_turns), outliving this request if the client leaves.
-    turn = chat_turns.start(conv.id, user.id)
+def start_turn(conv_id: int, owner_id: int, *, llm: Any, datasets: List[Dataset], history: List[Dict[str, str]],
+               message: str, image_ref: Optional[str], image_fresh: bool,
+               skill_ids: Optional[List[int]], pin_input: bool = False,
+               interactive: bool = True, word_report_mode: Optional[str] = None,
+               word_template: Optional[bytes] = None) -> "chat_turns.Turn":
+    """Start a turn in its OWN task and DB session (see services/chat_turns): it
+    outlives the request that started it if the client leaves."""
+    turn = chat_turns.start(conv_id, owner_id)
     turn.task = asyncio.create_task(_run_turn_task(
-        turn, owner_id=user.id, llm=llm, dataset_ids=[d.id for d in datasets], history=history,
-        message=body.message, image_ref=image_ref, image_fresh=image_fresh, skill_ids=body.skill_ids,
+        turn, owner_id=owner_id, llm=llm, dataset_ids=[d.id for d in datasets], history=history,
+        message=message, image_ref=image_ref, image_fresh=image_fresh, skill_ids=skill_ids,
+        pin_input=pin_input, interactive=interactive,
+        word_report_mode=word_report_mode, word_template=word_template,
     ))
-    return StreamingResponse(turn.follow(0), media_type="text/event-stream", headers=SSE_HEADERS)
+    return turn
 
 
 async def _run_turn_task(turn: "chat_turns.Turn", *, owner_id: int, llm: Any, dataset_ids: List[int],
                          history: List[Dict[str, str]], message: str, image_ref: Optional[str],
-                         image_fresh: bool, skill_ids: Optional[List[int]]) -> None:
+                         image_fresh: bool, skill_ids: Optional[List[int]],
+                         pin_input: bool = False, interactive: bool = True,
+                         word_report_mode: Optional[str] = None, word_template: Optional[bytes] = None) -> None:
     """One chat turn, start to finish, independent of any HTTP connection.
     Always ends by saving the assistant message: a finished answer, an error, or
     (after an explicit stop) what was produced so far."""
@@ -417,10 +539,12 @@ async def _run_turn_task(turn: "chat_turns.Turn", *, owner_id: int, llm: Any, da
                 skills_selected, skills_catalog = await load_for_chat(session, owner_id, skill_ids)
                 async for step in run_turn(
                     session=session, llm=llm, owner_id=owner_id, datasets=datasets,
-                    history=history, user_message=message, max_steps=8,
+                    history=history, user_message=message, max_steps=10,
                     pipeline_state=pipeline_state, image_ref=image_ref, image_fresh=image_fresh,
                     skills=skills_selected, skill_catalog=skills_catalog,
                     turn_ctx=turn_ctx, conversation_id=conv_id,
+                    pin_input=pin_input, interactive=interactive,
+                    word_report_mode=word_report_mode, word_template=word_template,
                 ):
                     # No server paths in what the client sees or what gets stored.
                     await turn.push(scrub({"kind": step.kind, "payload": step.payload}))

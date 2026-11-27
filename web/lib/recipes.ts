@@ -26,10 +26,22 @@ export const RECIPES: Recipe[] = [
 ];
 
 // ── sample-data generators (each starter ships its OWN data) ────────────────
+// Seeded (mulberry32), so every account gets the SAME sample data and the
+// home-page result cards match what the analysis actually returns. Each
+// generator reseeds first; unseeded random data made the DOE ranking differ per user.
+let _s = 1;
+function _seed(n: number) { _s = n >>> 0; }
+function _rand(): number {
+  _s = (_s + 0x6d2b79f5) >>> 0;
+  let t = _s;
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
 function _randn(): number {
   let u = 0, v = 0;
-  while (u === 0) u = Math.random();
-  while (v === 0) v = Math.random();
+  while (u === 0) u = _rand();
+  while (v === 0) v = _rand();
   return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
 }
 function _csv(headers: string[], rows: number[][]): string {
@@ -37,27 +49,31 @@ function _csv(headers: string[], rows: number[][]): string {
   return [headers.join(','), ...rows.map((r) => r.map(round).join(','))].join('\n');
 }
 function _doeCsv(): string {
+  _seed(20261120);
   const rows: number[][] = [];
   for (let i = 0; i < 60; i++) {
-    const thickness = 8 + Math.random() * 8, camber = Math.random() * 4, aoa = -2 + Math.random() * 10, sweep = Math.random() * 30;
+    const thickness = 8 + _rand() * 8, camber = _rand() * 4, aoa = -2 + _rand() * 10, sweep = _rand() * 30;
     rows.push([thickness, camber, aoa, sweep,
-      0.015 * thickness ** 2 + 0.6 * aoa ** 2 + 0.05 * camber + _randn() * 1.5,  // drag (thickness/aoa drive it; sweep is noise)
+      0.05 * thickness ** 2 + 0.6 * aoa ** 2 + 0.05 * camber + _randn() * 1.5,   // drag — same law as the server seed (seed_content._doe)
       1.3 * aoa + 0.9 * camber - 0.08 * thickness + _randn() * 0.5,              // lift
       2.2 * thickness + _randn() * 0.8]);                                         // mass
   }
   return _csv(['thickness', 'camber', 'aoa', 'sweep', 'drag', 'lift', 'mass'], rows);
 }
 function _scatterCsv(): string {
-  const xs = Array.from({ length: 40 }, () => Math.random() * 10).sort((a, b) => a - b);
+  _seed(7);
+  const xs = Array.from({ length: 40 }, () => _rand() * 10).sort((a, b) => a - b);
   return _csv(['x', 'y'], xs.map((x) => [x, Math.sin(x) + 0.15 * _randn()]));
 }
 function _signalCsv(): string {
+  _seed(11);
   const n = 400; const sig: number[] = [];
   for (let i = 0; i < n; i++) { const t = (i * 20) / (n - 1); sig.push(2 * Math.sin(2 * Math.PI * 0.5 * t) + 0.5 * Math.sin(2 * Math.PI * 2 * t) + 0.25 * _randn()); }
-  for (let k = 0; k < 5; k++) { const i = Math.floor(Math.random() * n); sig[i] += (Math.random() < 0.5 ? -1 : 1) * (4 + Math.random() * 3); }
+  for (let k = 0; k < 5; k++) { const i = Math.floor(_rand() * n); sig[i] += (_rand() < 0.5 ? -1 : 1) * (4 + _rand() * 3); }
   return _csv(['time_s', 'signal'], sig.map((s, i) => [(i * 20) / (n - 1), s]));
 }
 function _blobsCsv(): string {
+  _seed(13);
   const centers = [[0, 0], [6, 6], [0, 7]]; const rows: number[][] = [];
   for (const [cx, cy] of centers) for (let k = 0; k < 40; k++) rows.push([cx + 0.6 * _randn(), cy + 0.6 * _randn(), _randn()]);
   return _csv(['f1', 'f2', 'f3'], rows);

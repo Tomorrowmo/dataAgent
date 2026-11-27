@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import ReactMarkdown, { type Options } from 'react-markdown';
+import { downloadFile } from '@/lib/api';
 
 type RemarkPlugins = NonNullable<Options['remarkPlugins']>;
 
@@ -41,6 +42,7 @@ class MarkdownBoundary extends React.Component<
 
 function Rendered({ children }: { children: string }) {
   const [plugins, setPlugins] = useState<RemarkPlugins>(cachedGfm ?? []);
+  const [downloadError, setDownloadError] = useState('');
 
   useEffect(() => {
     if (!gfmSupported || cachedGfm) return;
@@ -54,7 +56,20 @@ function Rendered({ children }: { children: string }) {
     });
   }, []);
 
-  return <ReactMarkdown remarkPlugins={plugins}>{children}</ReactMarkdown>;
+  return <>
+    <ReactMarkdown remarkPlugins={plugins} components={{
+      a: ({ node: _node, href, children: label, ...props }) => (
+        <a {...props} href={href} onClick={(event) => {
+          if (!href || !/^\/api\/artifacts\/\d+\/export\?format=docx$/.test(href)) return;
+          event.preventDefault();
+          setDownloadError('');
+          void downloadFile(href.slice('/api'.length), '数据分析报告.docx')
+            .catch((error: Error) => setDownloadError(error.message));
+        }}>{label}</a>
+      ),
+    }}>{children}</ReactMarkdown>
+    {downloadError && <p role="alert">{downloadError}</p>}
+  </>;
 }
 
 export default function Markdown({ children }: { children: string }) {

@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>创建技能 · DataAgent</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f7fa;color:#202b40;font:15px/1.65 system-ui,sans-serif}header{background:#fff;border-bottom:1px solid #dde2eb;padding:16px 5%;font-weight:700}main{max-width:1080px;margin:42px auto;padding:0 20px}h1,h2,p{margin:0 0 14px}h1{font-size:30px}small,.muted{color:#52617a}.layout{display:grid;grid-template-columns:1fr;background:#fff;border:1px solid #dde2eb;border-radius:12px;overflow:hidden;min-height:540px}section{padding:26px 32px}button,input,textarea{font:inherit}button{cursor:pointer;border:1px solid #cdd6e5;border-radius:7px;padding:7px 13px;background:white;color:inherit}button.primary{background:#274568;color:white;border-color:#274568}button:disabled{opacity:.5;cursor:default}textarea{width:100%;border:1px solid #bdc9da;border-radius:7px;padding:10px;color:inherit;margin:8px 0 12px}textarea{resize:vertical}label{font-weight:600}.actions{display:flex;gap:8px;flex-wrap:wrap}.messages{height:230px;overflow:auto;scrollbar-width:thin;padding-right:10px;margin-bottom:16px}.messages p{padding:9px 12px;background:#f1f4f9;border-radius:7px;white-space:pre-wrap}.messages .you{margin-left:12%;background:#e7eff8}fieldset{border:0;border-top:1px solid #dde2eb;margin:12px 0;padding:8px 0}fieldset label{display:block;font-weight:400}output{display:block;margin-top:12px;color:#335774}[hidden]{display:none!important}@media(max-width:620px){.layout{grid-template-columns:1fr}section{padding:18px}}
+</style>
+<header>DataAgent <span class="muted"> / 技能</span></header>
+<main>
+<h1>创建技能</h1>
+<p class="muted">可点击原型。对话回复、参考资料和启用状态均为演示。</p>
+<div class="layout">
+<section id="chat">
+  <h2>和 AI 聊着创建</h2>
+  <div class="messages" id="messages" role="log" aria-label="技能创建对话"><p>你希望这个技能帮你完成什么分析？</p></div>
+  <form id="chat-form">
+    <label for="request">说说你想创建什么技能</label>
+    <textarea id="request" rows="2" required placeholder="例如，按统一规则分析风洞攻角扫描。也可以附上参考资料。"></textarea>
+    <div class="actions"><button class="primary">发送</button><button type="button" id="example">填入示例</button><button type="button" id="chat-draft" disabled>生成草稿</button></div>
+  </form>
+  <output id="github-status" aria-live="polite"></output>
+  <div id="files" hidden>
+    <label for="file-mode">演示来源</label>
+    <select id="file-mode"><option value="package">已有技能包</option><option value="code">普通代码</option></select>
+    <fieldset><legend>纳入草稿的文件</legend><div id="file-list"></div></fieldset>
+    <button type="button" class="primary" id="github-draft">生成草稿</button>
+  </div>
+</section>
+<section id="draft" hidden>
+  <h2>技能草稿</h2>
+  <p class="muted" id="source"></p>
+  <label for="body">SKILL.md</label>
+  <textarea id="body" rows="12" spellcheck="false"></textarea>
+  <div class="actions"><button type="button" class="primary" id="enable">启用</button><button type="button" id="back">返回继续修改</button></div>
+  <output id="draft-status" aria-live="polite"></output>
+</section>
+</div>
+</main>
+<script>
+const get = id => document.getElementById(id);
+const history = [];
+let sourceUrl = '';
+const samples = {
+  package: ['SKILL.md', 'scripts/analyze.py', 'references/columns.md'],
+  code: ['README.md', 'analyze.py', 'requirements.txt']
+};
+
+function show(view) {
+  get('chat').hidden = view === 'draft';
+  get('draft').hidden = view !== 'draft';
+}
+
+get('example').onclick = () => {
+  get('request').value = '帮我做一个风洞攻角扫描技能，检查攻角和 CL、CD、Cm，画曲线并报告升力线斜率和失速攻角。';
+  get('request').focus();
+};
+
+function message(value, user = false) {
+  const entry = document.createElement('p');
+  entry.textContent = value;
+  entry.classList.toggle('you', user);
+  get('messages').append(entry);
+  get('messages').scrollTop = get('messages').scrollHeight;
+}
+
+get('chat-form').onsubmit = event => {
+  event.preventDefault();
+  const value = get('request').value.trim();
+  if (!value) return;
+  message(value, true);
+  get('request').value = '';
+  if (/^https?:\/\/github\.com(?:\/|$)/i.test(value)) {
+    loadFiles(value);
+    return;
+  }
+  get('files').hidden = true;
+  get('github-status').textContent = '';
+  history.push(value);
+  message(history.length === 1
+    ? '有哪些必须遵循的规则？如果是风洞分析，请补充失速判据。没定下来的规则可以先留待确认。'
+    : '收到。我会把这条要求写进草稿。你可以继续补充，也可以生成草稿。');
+  get('request').value = '';
+  get('chat-draft').disabled = false;
+};
+
+function preview(source, draft) {
+  get('source').textContent = source;
+  get('body').value = draft;
+  get('draft-status').textContent = '待启用';
+  get('enable').disabled = false;
+  show('draft');
+}
+
+get('chat-draft').onclick = () => {
+  const name = /风洞|攻角/.test(history[0]) ? '风洞攻角扫描' : '自定义分析';
+  const followups = history.slice(1).map(value => '- ' + value).join('\n');
+  preview('来自创建对话', [
+    '# ' + name, '', '## 分析目标', history[0], '', '## 执行步骤',
+    '1. 检查输入数据和必要字段。', '2. 按用户要求分析，并注明使用的数据。', '',
+    '## 补充规则', followups || '待确认，试用时先询问用户。'
+  ].join('\n'));
+};
+
+function renderFiles() {
+  const mode = get('file-mode').value;
+  get('file-list').replaceChildren();
+  for (const name of samples[mode]) {
+    const label = document.createElement('label');
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = true;
+    checkbox.value = name;
+    label.append(checkbox, ' ' + name);
+    get('file-list').append(label);
+  }
+}
+
+function loadFiles(value) {
+  get('files').hidden = true;
+  const url = new URL(value);
+  if (url.origin !== 'https://github.com' || url.pathname.split('/').filter(Boolean).length < 2) {
+    get('github-status').textContent = '请输入 GitHub 仓库或仓库内文件的 HTTPS 链接。';
+    return;
+  }
+  sourceUrl = url.href;
+  get('github-status').textContent = '演示文件列表 · 示例版本 a1b2c3d';
+  renderFiles();
+  get('files').hidden = false;
+}
+
+get('file-mode').onchange = renderFiles;
+get('github-draft').onclick = () => {
+  const selected = [...get('file-list').querySelectorAll('input:checked')].map(input => input.value);
+  const packageMode = get('file-mode').value === 'package';
+  const entry = packageMode ? 'SKILL.md' : 'analyze.py';
+  if (!selected.includes(entry)) {
+    get('github-status').textContent = '请选择 ' + entry + ' 后再生成草稿。';
+    return;
+  }
+  preview(sourceUrl + ' · 示例版本 a1b2c3d', [
+    '# 攻角扫描分析', '',
+    packageMode ? '以下为示例技能的原说明。' : '以下为基于示例代码生成的说明。', '',
+    '## 输入与输出', '输入含攻角和气动系数的表格，输出扫描曲线和汇总。', '',
+    '## 文件', ...selected.map(name => '- ' + name), '',
+    '## 依赖', selected.includes('requirements.txt') ? '参见 requirements.txt。' : '待确认。'
+  ].join('\n'));
+};
+
+get('back').onclick = () => show('chat');
+get('enable').onclick = () => {
+  if (!get('body').value.trim()) {
+    get('draft-status').textContent = '请填写技能说明。';
+    return;
+  }
+  get('enable').disabled = true;
+  get('draft-status').textContent = '演示状态：已启用。在正式版中可从对话的 Skills 列表选用。';
+};
+</script>
+</html>

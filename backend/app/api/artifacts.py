@@ -8,7 +8,7 @@ import re
 
 import pandas as pd
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from urllib.parse import quote
 
@@ -87,4 +87,11 @@ async def export_artifact(
     session: AsyncSession = Depends(get_db),
 ):
     a, p = await _owned_file(session, artifact_id, user)
+    if a.kind == "word_report":
+        return FileResponse(
+            p,
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            filename="数据分析报告.docx",
+            headers={"Cache-Control": "private, no-store"},
+        )
     return dataframe_download(_read_table(p), f"result_{a.id}", format)

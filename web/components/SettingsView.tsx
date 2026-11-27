@@ -2,6 +2,7 @@
 
 import { Hint } from '@/components/ui';
 import HomeExamplesEditor from '@/components/HomeExamplesEditor';
+import A2ASettings from '@/components/A2ASettings';
 import { useEffect, useState } from 'react';
 import { BrainCircuit, Save, CheckCircle2, AlertTriangle, Loader2 } from 'lucide-react';
 import { api, type RetentionPolicy } from '@/lib/api';
@@ -78,8 +79,44 @@ function presetFor(base_url: string): PresetId {
   return hit?.id ?? 'custom';
 }
 
-export default function SettingsView() {
+type SettingsTab = 'account' | 'retention' | 'examples' | 'a2a';
+const SETTINGS_TABS: { id: SettingsTab; label: string; admin: boolean }[] = [
+  { id: 'account', label: '账号与大模型', admin: false },
+  { id: 'retention', label: '中间结果保留', admin: true },
+  { id: 'examples', label: '主页示例问题', admin: true },
+  { id: 'a2a', label: 'A2A 对外访问', admin: true },
+];
+const TAB_KEY = 'rlab.settingsTab';
+
+function initialTab(): SettingsTab {
+  if (typeof window === 'undefined') return 'account';
+  const m = /^#settings\/(\w+)/.exec(window.location.hash);
+  const fromHash = m && SETTINGS_TABS.find((x) => x.id === m[1]);
+  if (fromHash) return fromHash.id;
+  try {
+    const v = localStorage.getItem(TAB_KEY);
+    const hit = SETTINGS_TABS.find((x) => x.id === v);
+    if (hit) return hit.id;
+  } catch { /* storage blocked */ }
+  return 'account';
+}
+
+export default function SettingsView({ onOpenConversation }: { onOpenConversation?: (id: number) => void } = {}) {
   const t = useT();
+  const [tabState, setTab] = useState<SettingsTab | null>(null);
+  const tab: SettingsTab = tabState ?? 'account';
+  const [a2aOn, setA2aOn] = useState<boolean | null>(null);
+  // read the tab after mount (the server render can't see the hash / storage) — must run before the effect below
+  useEffect(() => { setTab(initialTab()); }, []);
+  // the address bar carries the tab (#settings/a2a) so a link opens straight on it
+  // Persist only once the real tab is known — writing 'account' before it was read
+  // wiped a deep link. (Clearing the hash on leaving lives in app/page.tsx: an
+  // unmount cleanup here also fires on React's dev double-mount and lost it.)
+  useEffect(() => {
+    if (!tabState) return;
+    try { localStorage.setItem(TAB_KEY, tabState); } catch { /* storage blocked */ }
+    try { window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#settings/${tabState}`); } catch { /* ignore */ }
+  }, [tabState]);
   const [hasKey, setHasKey] = useState(false);
   const [email, setEmail] = useState('');
   const [name, setName] = useState('');
@@ -136,8 +173,24 @@ export default function SettingsView() {
   return (
     <div className="p-6 max-w-2xl">
       <h2 className="text-xl font-semibold mb-1">{t('set.title')}</h2>
-      <p className="text-sm text-ink-500 mb-6">{t('set.sub')}</p>
+      <p className={`text-sm text-ink-500 ${isAdmin ? 'mb-4' : 'mb-6'}`}>{t('set.sub')}</p>
 
+      {isAdmin && (
+        <div className="sticky top-0 z-10 bg-ink-100 -mx-6 px-6 pt-1 mb-5">
+          <div role="tablist" className="flex gap-6 border-b border-ink-200">
+            {SETTINGS_TABS.map((x) => (
+              <button key={x.id} type="button" role="tab" aria-selected={tab === x.id} onClick={() => setTab(x.id)}
+                className={`pb-2 -mb-px text-sm border-b-2 inline-flex items-center gap-1.5 whitespace-nowrap ${
+                  tab === x.id ? 'border-brand-600 text-ink-900 font-medium' : 'border-transparent text-ink-600 hover:text-ink-900'}`}>
+                {x.label}
+                {x.id === 'a2a' && a2aOn && <span className="w-1.5 h-1.5 rounded-full bg-success-600" title="入口已开启" />}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {(!isAdmin || tab === 'account') && (<>
       <div className="bg-white rounded-2xl ring-1 ring-ink-200 p-5 mb-5">
         <h3 className="font-medium mb-2">{t('set.account')}</h3>
         <div className="text-sm text-ink-700">{t('set.email')} <span className="font-mono">{email}</span></div>
@@ -228,8 +281,15 @@ export default function SettingsView() {
         </button>
         {error && <div className="mt-3 text-sm text-red-600 flex items-center gap-2"><AlertTriangle className="w-4 h-4" /> {error}</div>}
       </div>
-      {isAdmin && <RetentionSettings />}
-      {isAdmin && <HomeExamplesEditor />}
+      </>)}
+      {isAdmin && tab === 'retention' && <div className="[&>div:first-child]:mt-0"><RetentionSettings /></div>}
+      {isAdmin && tab === 'examples' && <div className="[&>div:first-child]:mt-0"><HomeExamplesEditor /></div>}
+      {/* kept mounted (hidden) so the tab's on/off dot is known without opening it */}
+      {isAdmin && (
+        <div className={`[&>div:first-child]:mt-0 ${tab === 'a2a' ? '' : 'hidden'}`}>
+          <A2ASettings onOpenConversation={onOpenConversation} onEnabledChange={setA2aOn} />
+        </div>
+      )}
     </div>
   );
 }

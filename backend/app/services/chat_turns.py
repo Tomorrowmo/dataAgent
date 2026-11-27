@@ -50,6 +50,23 @@ class Turn:
             self._cond.notify_all()
         asyncio.get_running_loop().call_later(_LINGER_S, _forget, self)
 
+    async def events_from(self, start: int = 0, heartbeat: float = _HEARTBEAT_S) -> AsyncIterator[Optional[Dict[str, Any]]]:
+        """Raw events from `start` until the turn ends; yields None every
+        `heartbeat` seconds of silence. For in-process consumers (A2A adapter)."""
+        i = start
+        while True:
+            while i < len(self.events):
+                yield self.events[i]
+                i += 1
+            if self.done:
+                return
+            async with self._cond:
+                if i >= len(self.events) and not self.done:
+                    try:
+                        await asyncio.wait_for(self._cond.wait(), timeout=heartbeat)
+                    except asyncio.TimeoutError:
+                        yield None
+
     async def follow(self, start: int = 0) -> AsyncIterator[str]:
         """SSE lines: every event from `start`, then new ones until the turn ends.
         Cancelling this generator (client gone) never touches the turn itself."""

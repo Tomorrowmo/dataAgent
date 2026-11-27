@@ -186,7 +186,7 @@ class LLMClient:
         return self._anthropic_text(resp)
 
     async def _stream_anthropic(
-        self, messages: List[Dict[str, Any]], *, max_tokens: int,
+        self, messages: List[Dict[str, Any]], *, max_tokens: int, info: Optional[Dict[str, Any]] = None,
     ) -> AsyncIterator[str]:
         system, msgs = self._to_anthropic(messages)
         client = self._anthropic_client()
@@ -202,6 +202,9 @@ class LLMClient:
                 async for text in stream.text_stream:
                     if text:
                         yield text
+                if info is not None:
+                    final = await stream.get_final_message()
+                    info["finish"] = "length" if getattr(final, "stop_reason", None) == "max_tokens" else "stop"
         except Exception as e:
             raise LLMError(f"Claude 流式调用失败: {type(e).__name__}: {str(e)[:400]}") from e
         finally:
@@ -215,7 +218,9 @@ class LLMClient:
         temperature: float = 0.2,
         max_tokens: int = 4000,
         json_mode: bool = False,
+        thinking: bool = True,
     ) -> str:
+        """`thinking=False` skips DeepSeek's reasoning (fast, cheap wrap-up calls)."""
         if not self.is_configured:
             raise LLMError(
                 "LLM is not configured. Set DEEPSEEK_API_KEY in .env, or store a per-user API key in Settings."
@@ -223,7 +228,7 @@ class LLMClient:
         if self.is_anthropic:
             # `temperature` accepted and ignored — see the module docstring.
             return await self._chat_anthropic(messages, max_tokens=max_tokens, json_mode=json_mode)
-        text, finish = await self._chat_once(messages, temperature, max_tokens, json_mode, thinking_off=False)
+        text, finish = await self._chat_once(messages, temperature, max_tokens, json_mode, thinking_off=not thinking)
         if not text and finish == "length" and self._thinking_on():
             # Reasoning ate the whole budget before any answer — retry without it.
             text, finish = await self._chat_once(messages, temperature, max_tokens, json_mode, thinking_off=True)
@@ -282,11 +287,16 @@ class LLMClient:
         *,
         temperature: float = 0.2,
         max_tokens: int = 4000,
+        info: Optional[Dict[str, Any]] = None,
     ) -> AsyncIterator[str]:
+        """`info`, when given, receives {"finish": "length" | "stop" | …} so the
+        caller can tell a reply cut off by the token limit and continue it."""
         if not self.is_configured:
             raise LLMError("LLM is not configured.")
+        if info is None:
+            info = {}
         if self.is_anthropic:
-            async for delta in self._stream_anthropic(messages, max_tokens=max_tokens):
+            async for delta in self._stream_anthropic(messages, max_tokens=max_tokens, info=info):
                 yield delta
             return
         state: Dict[str, Any] = {}
@@ -299,6 +309,12 @@ class LLMClient:
             async for delta in self._stream_once(messages, temperature, max_tokens, state, thinking_off=True):
                 got = True
                 yield delta
+        if not got and state.get("finish") == "length":
+            # Still empty and cut off: one more try with double the budget, no thinking.
+            async for delta in self._stream_once(messages, temperature, max_tokens * 2, state, thinking_off=True):
+                got = True
+                yield delta
+        info["finish"] = state.get("finish")
         if not got:
             raise LLMError(f"模型没有返回任何内容(finish_reason={state.get('finish')}),请重试。")
 
